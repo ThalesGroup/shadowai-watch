@@ -1,4 +1,4 @@
-# shadowai-watch
+# ShadowAI Watch
 
 **Passive OS-level discovery and auditing for AI coding agents on Linux.**
 
