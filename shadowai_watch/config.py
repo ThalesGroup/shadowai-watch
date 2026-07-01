@@ -1,0 +1,85 @@
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+
+@dataclass
+class ExportConfig:
+    enabled: bool = False
+    endpoint_url: str = ""
+    export_file: Path | None = None
+    api_key: str = ""
+    ca_bundle: str | None = None
+    verify_tls: bool = True
+    batch_size: int = 50
+    batch_interval: float = 2.0
+    queue_size: int = 5000
+    spool_file: Path = field(
+        default_factory=lambda: Path.home() / ".shadowai_watch" / "export_spool.jsonl"
+    )
+    spool_max_size: int = 50 * 1024 * 1024
+    retry_max_interval: float = 60.0
+    connect_timeout: float = 10.0
+
+    def __post_init__(self):
+        if not self.endpoint_url:
+            self.endpoint_url = os.environ.get("SHADOWAI_WATCH_EXPORT_URL", "")
+        if not self.api_key:
+            self.api_key = os.environ.get("SHADOWAI_WATCH_EXPORT_API_KEY", "")
+        if not self.ca_bundle:
+            env_ca = os.environ.get("SHADOWAI_WATCH_EXPORT_CA_BUNDLE", "")
+            self.ca_bundle = env_ca if env_ca else None
+        if self.endpoint_url or self.export_file:
+            self.enabled = True
+
+
+# Seed values for the known-vendors list. The list at
+# ~/.shadowai_watch/known_vendors.jsonl is created from this dict on first run
+# and is the source of truth thereafter; edits to this constant only affect
+# fresh installs.
+LLM_PROVIDER_DOMAINS: dict[str, list[str]] = {
+    "openai": ["api.openai.com"],
+    "anthropic": ["api.anthropic.com"],
+    "google": ["generativelanguage.googleapis.com"],
+    "mistral": ["api.mistral.ai"],
+    "cohere": ["api.cohere.ai", "api.cohere.com"],
+    "deepseek": ["api.deepseek.com"],
+    "xai": ["api.x.ai"],
+    "aws_bedrock": [
+        "bedrock-runtime.us-east-1.amazonaws.com",
+        "bedrock-runtime.us-west-2.amazonaws.com",
+        "bedrock-runtime.eu-west-1.amazonaws.com",
+        "bedrock-runtime.ap-northeast-1.amazonaws.com",
+        "bedrock-runtime.ap-southeast-1.amazonaws.com",
+    ],
+    "azure_openai": [
+        "eastus.api.cognitive.microsoft.com",
+        "westus.api.cognitive.microsoft.com",
+        "eastus2.api.cognitive.microsoft.com",
+    ],
+}
+
+
+@dataclass
+class ShadowAIWatchConfig:
+    mode: str = "auto"  # auto, polling, sni, ebpf, all
+    scan_interval: float = 0.2
+    dns_interval: float = 60.0
+    watch_depth: int = 3
+    log_file: Path = field(default_factory=lambda: Path.home() / ".shadowai_watch" / "audit.jsonl")
+    max_log_size: int = 100 * 1024 * 1024  # 100MB
+    dedup_max_entries: int = 10_000
+    grace_period: float = 10.0
+    provider_domains: dict[str, list[str]] = field(default_factory=lambda: dict(LLM_PROVIDER_DOMAINS))
+    known_vendors_file: Path = field(
+        default_factory=lambda: Path.home() / ".shadowai_watch" / "known_vendors.jsonl"
+    )
+    ignored_vendors_file: Path = field(
+        default_factory=lambda: Path.home() / ".shadowai_watch" / "ignored_vendors.jsonl"
+    )
+    export: ExportConfig = field(default_factory=ExportConfig)
+
+    def ensure_dirs(self):
+        self.log_file.parent.mkdir(parents=True, exist_ok=True)

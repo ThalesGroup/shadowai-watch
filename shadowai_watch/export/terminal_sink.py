@@ -1,0 +1,113 @@
+from __future__ import annotations
+
+import os
+import sys
+from datetime import datetime
+from typing import Any, TextIO
+
+
+RESET = "\x1b[0m"
+DIM = "\x1b[2m"
+TAG = "\x1b[36m"  # cyan, muted-friendly
+
+# Stable palette of ANSI 256-color foreground codes for per-agent coloring.
+# Picked to be readable on both light and dark backgrounds and visually distinct.
+_AGENT_PALETTE = [
+    "\x1b[38;5;39m",   # bright blue
+    "\x1b[38;5;208m",  # orange
+    "\x1b[38;5;46m",   # green
+    "\x1b[38;5;201m",  # magenta
+    "\x1b[38;5;226m",  # yellow
+    "\x1b[38;5;51m",   # bright cyan
+    "\x1b[38;5;213m",  # pink
+    "\x1b[38;5;141m",  # purple
+]
+
+
+class TerminalSink:
+    """Prints each event as one colored, time-stamped line.
+
+    Color is assigned per agent_pid so concurrent agents are easy to follow.
+    Disables coloring on non-TTYs and when NO_COLOR is set in the environment.
+    """
+
+    def __init__(self, stream: TextIO | None = None, force_color: bool | None = None):
+        self._stream = stream if stream is not None else sys.stdout
+        if force_color is None:
+            self._use_color = (
+                hasattr(self._stream, "isatty")
+                and self._stream.isatty()
+                and "NO_COLOR" not in os.environ
+            )
+        else:
+            self._use_color = force_color
+
+    def start(self) -> None:
+        pass
+
+    def stop(self, timeout: float = 5.0) -> None:
+        pass
+
+    def handle(self, envelope: dict[str, Any]) -> None:
+        line = self.format(envelope)
+        try:
+            self._stream.write(line + "\n")
+            self._stream.flush()
+        except (OSError, ValueError):
+            pass
+
+    def format(self, envelope: dict[str, Any]) -> str:
+        event = envelope.get("event", {})
+        ts = _format_timestamp(event.get("timestamp", ""))
+        event_type = event.get("event_type", "?")
+        agent_pid = event.get("agent_pid", 0)
+        detail = format_event_detail(event)
+
+        if self._use_color:
+            tag = f"{TAG}[{event_type}]{RESET}"
+            pid_color = _AGENT_PALETTE[agent_pid % len(_AGENT_PALETTE)]
+            pid_label = f"{pid_color}PID {agent_pid}{RESET}"
+            ts_part = f"{DIM}{ts}{RESET}"
+        else:
+            tag = f"[{event_type}]"
+            pid_label = f"PID {agent_pid}"
+            ts_part = ts
+
+        return f"{ts_part}  {tag}  {pid_label}  {detail}"
+
+
+def format_event_detail(event: dict[str, Any]) -> str:
+    """Render the event-specific suffix shown after the PID column."""
+    etype = event.get("event_type", "")
+    if etype == "agent_discovered":
+        cmdline = event.get("agent_cmdline", []) or []
+        domain = event.get("llm_domain", "?")
+        provider = event.get("llm_provider", "?")
+        return f"{' '.join(cmdline[:4])} -> {domain} ({provider})"
+    if etype == "command_executed":
+        cmdline = event.get("process_cmdline", []) or []
+        return " ".join(cmdline[:4])
+    if etype == "file_modified":
+        return f"{event.get('operation', '?')} {event.get('path', '?')}"
+    if etype == "network_connection":
+        host = event.get("remote_hostname") or event.get("remote_ip") or "?"
+        port = event.get("remote_port", "?")
+        return f"{host}:{port}"
+    if etype == "agent_exited":
+        return f"ran {event.get('duration_seconds', '?')}s, {event.get('total_events', '?')} events"
+    return ""
+
+
+def _format_timestamp(iso_ts: str) -> str:
+    """Convert envelope ISO timestamp to local 'YYYY-MM-DD HH:MM:SS.mmm'.
+
+    Falls back to the raw string if parsing fails so we never lose the date.
+    """
+    if not iso_ts:
+        return datetime.now().strftime("%Y-%m-%d %H:%M:%S.") + f"{datetime.now().microsecond // 1000:03d}"
+    try:
+        dt = datetime.fromisoformat(iso_ts)
+    except ValueError:
+        return iso_ts
+    local = dt.astimezone()
+    return local.strftime("%Y-%m-%d %H:%M:%S.") + f"{local.microsecond // 1000:03d}"

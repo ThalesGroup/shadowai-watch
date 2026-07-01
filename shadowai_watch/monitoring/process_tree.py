@@ -1,0 +1,113 @@
+from __future__ import annotations
+
+import logging
+import os
+
+from shadowai_watch.models import ProcessInfo
+from shadowai_watch.util.proc_helpers import read_process_info, read_ppid
+
+log = logging.getLogger(__name__)
+
+_PROC_ERRORS = (FileNotFoundError, ProcessLookupError, PermissionError, OSError)
+
+
+class ProcessTree:
+    """Tracks a process and all its descendants."""
+
+    def __init__(self, root: ProcessInfo):
+        self._root = root
+        self._current: dict[tuple[int, int], ProcessInfo] = {root.identity: root}
+        self._previous_keys: set[tuple[int, int]] = {root.identity}
+
+    @property
+    def root(self) -> ProcessInfo:
+        return self._root
+
+    @property
+    def pids(self) -> set[int]:
+        return {pid for pid, _ in self._current}
+
+    @property
+    def identities(self) -> set[tuple[int, int]]:
+        return set(self._current.keys())
+
+    def contains_pid(self, pid: int) -> bool:
+        return pid in self.pids
+
+    def get_process(self, pid: int) -> ProcessInfo | None:
+        for (p, _), info in self._current.items():
+            if p == pid:
+                return info
+        return None
+
+    def is_root_alive(self) -> bool:
+        try:
+            os.kill(self._root.pid, 0)
+            return True
+        except (ProcessLookupError, PermissionError):
+            return False
+
+    def scan(self) -> tuple[list[ProcessInfo], list[tuple[int, int]]]:
+        """Scan for tree changes. Returns (new_processes, exited_identities)."""
+        new_tree = self._build_tree()
+
+        new_keys = set(new_tree.keys())
+        old_keys = self._previous_keys
+
+        added = new_keys - old_keys
+        removed = old_keys - new_keys
+
+        new_processes = [new_tree[k] for k in added if k != self._root.identity]
+        exited = list(removed)
+
+        self._current = new_tree
+        self._previous_keys = new_keys
+
+        return new_processes, exited
+
+    def _build_tree(self) -> dict[tuple[int, int], ProcessInfo]:
+        tree: dict[tuple[int, int], ProcessInfo] = {}
+
+        root_info = read_process_info(self._root.pid)
+        if root_info is None or root_info.start_time != self._root.start_time:
+            return tree
+
+        tree[root_info.identity] = root_info
+        frontier = [root_info.pid]
+
+        while frontier:
+            pid = frontier.pop()
+            children = self._get_children(pid)
+            for cpid in children:
+                if any(p == cpid for p, _ in tree):
+                    continue
+                cinfo = read_process_info(cpid)
+                if cinfo is not None and cinfo.ppid == pid:
+                    tree[cinfo.identity] = cinfo
+                    frontier.append(cpid)
+
+        return tree
+
+    def _get_children(self, pid: int) -> list[int]:
+        children_path = f"/proc/{pid}/task/{pid}/children"
+        try:
+            with open(children_path) as f:
+                content = f.read().strip()
+                if content:
+                    return [int(p) for p in content.split()]
+                return []
+        except _PROC_ERRORS:
+            return self._find_children_by_ppid_scan(pid)
+
+    def _find_children_by_ppid_scan(self, parent_pid: int) -> list[int]:
+        children = []
+        try:
+            for entry in os.listdir("/proc"):
+                if not entry.isdigit():
+                    continue
+                ppid = read_ppid(int(entry))
+                if ppid == parent_pid:
+                    children.append(int(entry))
+        except _PROC_ERRORS:
+            pass
+        return children

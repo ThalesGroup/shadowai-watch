@@ -1,0 +1,244 @@
+"""User-managed catalog of AI vendors.
+
+Two lists, each a JSONL file in `~/.shadowai_watch/`:
+
+- `known_vendors.jsonl` — AI vendors we monitor for. Connections to these
+  vendors produce `AGENT_DISCOVERED` events. Seeded on first run from the
+  built-in defaults in config.py (the 16 baked-in provider domains).
+- `ignored_vendors.jsonl` — AI vendors to suppress: connections matching
+  any pattern here are silently dropped before reporting. Empty by default.
+
+Everything not in either list is unmaintained: the discovery backends do
+not emit events for those connections.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import json
+import logging
+import os
+import tempfile
+import threading
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, TextIO
+
+log = logging.getLogger(__name__)
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+@dataclass
+class KnownVendor:
+    name: str
+    domain_pattern: str
+    cmdline_pattern: str | None = None
+    added_at: str = field(default_factory=_now_iso)
+
+    def matches(self, domain: str, cmdline: list[str]) -> bool:
+        if not fnmatch.fnmatchcase(domain, self.domain_pattern):
+            return False
+        if self.cmdline_pattern is None:
+            return True
+        joined = " ".join(cmdline)
+        return fnmatch.fnmatchcase(joined, self.cmdline_pattern)
+
+    def to_dict(self) -> dict[str, Any]:
+        d = asdict(self)
+        if d["cmdline_pattern"] is None:
+            d.pop("cmdline_pattern")
+        return d
+
+
+@dataclass
+class IgnoredVendor:
+    domain_pattern: str
+    added_at: str = field(default_factory=_now_iso)
+
+    def matches(self, domain: str) -> bool:
+        return fnmatch.fnmatchcase(domain, self.domain_pattern)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+class VendorStore:
+    """Thread-safe loader/writer for the known- and ignored-vendor lists."""
+
+    def __init__(
+        self,
+        known_path: Path,
+        ignored_path: Path,
+        seed_known: dict[str, list[str]] | None = None,
+    ):
+        self._known_path = known_path
+        self._ignored_path = ignored_path
+        self._seed_known = seed_known or {}
+        self._lock = threading.Lock()
+        self._known: list[KnownVendor] = []
+        self._ignored: list[IgnoredVendor] = []
+        self._loaded = False
+
+    def load(self) -> None:
+        """Idempotently load both files into memory. Seeds known_vendors.jsonl if absent."""
+        with self._lock:
+            if self._loaded:
+                return
+            self._known_path.parent.mkdir(parents=True, exist_ok=True)
+            if not self._known_path.exists() and self._seed_known:
+                self._seed_known_unlocked()
+            self._known = list(_read_jsonl(self._known_path, KnownVendor))
+            self._ignored = list(_read_jsonl(self._ignored_path, IgnoredVendor))
+            self._loaded = True
+
+    def _seed_known_unlocked(self) -> None:
+        for provider, domains in self._seed_known.items():
+            for domain in domains:
+                _append_jsonl(
+                    self._known_path,
+                    KnownVendor(name=provider, domain_pattern=domain).to_dict(),
+                )
+
+    def match_known(self, domain: str, cmdline: list[str]) -> KnownVendor | None:
+        with self._lock:
+            for vendor in self._known:
+                if vendor.matches(domain, cmdline):
+                    return vendor
+        return None
+
+    def is_ignored(self, domain: str) -> bool:
+        with self._lock:
+            return any(v.matches(domain) for v in self._ignored)
+
+    def list_known(self) -> list[KnownVendor]:
+        with self._lock:
+            return list(self._known)
+
+    def list_ignored(self) -> list[IgnoredVendor]:
+        with self._lock:
+            return list(self._ignored)
+
+    def add_known(self, vendor: KnownVendor) -> None:
+        with self._lock:
+            self._known.append(vendor)
+            _append_jsonl(self._known_path, vendor.to_dict())
+
+    def add_ignored(self, vendor: IgnoredVendor) -> None:
+        with self._lock:
+            self._ignored.append(vendor)
+            _append_jsonl(self._ignored_path, vendor.to_dict())
+
+    def remove_known(self, name: str) -> int:
+        with self._lock:
+            before = len(self._known)
+            self._known = [v for v in self._known if v.name != name]
+            if len(self._known) != before:
+                _rewrite_jsonl(self._known_path, (v.to_dict() for v in self._known))
+            return before - len(self._known)
+
+    def remove_ignored(self, domain_pattern: str) -> int:
+        with self._lock:
+            before = len(self._ignored)
+            self._ignored = [
+                v for v in self._ignored if v.domain_pattern != domain_pattern
+            ]
+            if len(self._ignored) != before:
+                _rewrite_jsonl(
+                    self._ignored_path, (v.to_dict() for v in self._ignored)
+                )
+            return before - len(self._ignored)
+
+    def export(self, out: TextIO) -> None:
+        with self._lock:
+            json.dump(
+                {
+                    "known_vendors": [v.to_dict() for v in self._known],
+                    "ignored_vendors": [v.to_dict() for v in self._ignored],
+                },
+                out,
+                indent=2,
+            )
+            out.write("\n")
+
+    def load_from(self, source: TextIO, *, merge: bool) -> tuple[int, int]:
+        data = json.load(source)
+        new_known = [
+            _entry_from_dict(d, KnownVendor) for d in data.get("known_vendors", [])
+        ]
+        new_ignored = [
+            _entry_from_dict(d, IgnoredVendor) for d in data.get("ignored_vendors", [])
+        ]
+        with self._lock:
+            if merge:
+                existing_names = {v.name for v in self._known}
+                existing_patterns = {v.domain_pattern for v in self._ignored}
+                added_known = [v for v in new_known if v.name not in existing_names]
+                added_ignored = [
+                    v for v in new_ignored if v.domain_pattern not in existing_patterns
+                ]
+                self._known.extend(added_known)
+                self._ignored.extend(added_ignored)
+            else:
+                self._known = new_known
+                self._ignored = new_ignored
+                added_known = new_known
+                added_ignored = new_ignored
+            _rewrite_jsonl(self._known_path, (v.to_dict() for v in self._known))
+            _rewrite_jsonl(self._ignored_path, (v.to_dict() for v in self._ignored))
+        return (len(added_known), len(added_ignored))
+
+
+def _entry_from_dict(data: dict[str, Any], cls):
+    fields = {k: data.get(k) for k in cls.__dataclass_fields__ if k in data}
+    return cls(**fields)
+
+
+def _read_jsonl(path: Path, cls):
+    if not path.exists():
+        return
+    try:
+        with open(path) as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    yield _entry_from_dict(json.loads(line), cls)
+                except (json.JSONDecodeError, TypeError) as e:
+                    log.warning("Skipping malformed line in %s: %s", path, e)
+    except OSError as e:
+        log.warning("Failed to read %s: %s", path, e)
+
+
+def _append_jsonl(path: Path, record: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(
+        str(path),
+        os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+        0o600,
+    )
+    try:
+        os.write(fd, (json.dumps(record) + "\n").encode("utf-8"))
+    finally:
+        os.close(fd)
+
+
+def _rewrite_jsonl(path: Path, records) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=path.name + ".", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w") as f:
+            for record in records:
+                f.write(json.dumps(record) + "\n")
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, path)
+    except OSError:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise

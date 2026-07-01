@@ -1,0 +1,451 @@
+from __future__ import annotations
+
+import logging
+import signal
+import threading
+import time
+
+from shadowai_watch.audit.event_log import EventLog
+from shadowai_watch.config import ShadowAIWatchConfig
+from shadowai_watch.discovery.base import DiscoveryBackend
+from shadowai_watch.discovery.dns_resolver import DnsResolver
+from shadowai_watch.discovery.vendors import VendorStore
+from shadowai_watch.discovery.proc_scanner import ProcNetScanner
+from shadowai_watch.export.envelope import EnvelopeBuilder
+from shadowai_watch.export.file_worker import FileExportWorker
+from shadowai_watch.export.host_info import HostInfo
+from shadowai_watch.export.queue import ExportQueue
+from shadowai_watch.export.terminal_sink import TerminalSink
+from shadowai_watch.export.worker import ExportWorker
+from shadowai_watch.models import AuditEvent, EventType, ProcessInfo, TrackedAgent
+from shadowai_watch.monitoring.command_monitor import CommandMonitor
+from shadowai_watch.monitoring.inotify_watcher import InotifyWatcher
+from shadowai_watch.monitoring.network_monitor import NetworkMonitor
+from shadowai_watch.monitoring.process_tree import ProcessTree
+from shadowai_watch.util.privileges import Privileges
+
+log = logging.getLogger(__name__)
+
+
+class _QueueSink:
+    """Adapts a queue-backed worker to the sink interface (handle/start/stop)."""
+
+    def __init__(self, queue: ExportQueue, worker):
+        self._queue = queue
+        self._worker = worker
+
+    def handle(self, envelope):
+        self._queue.enqueue(envelope)
+
+    def start(self):
+        self._worker.start()
+
+    def stop(self, timeout: float = 5.0):
+        self._worker.stop(timeout=timeout)
+
+
+class AgentState:
+    """Holds all monitoring state for a single tracked agent."""
+
+    def __init__(self, agent: TrackedAgent, config: ShadowAIWatchConfig):
+        self.agent = agent
+        self.tree = ProcessTree(agent.root)
+        self.command_monitor = CommandMonitor(self.tree)
+        self.inotify = InotifyWatcher()
+        self.network_monitor = NetworkMonitor()
+        self.grace_deadline: float | None = None
+
+        if agent.root.cwd:
+            count = self.inotify.add_watch_recursive(
+                agent.root.cwd, max_depth=config.watch_depth
+            )
+            log.info("Watching %d directories under %s", count, agent.root.cwd)
+
+    def teardown(self):
+        self.inotify.close()
+
+
+class MonitorOrchestrator:
+    """Coordinates discovery and monitoring of all AI agents."""
+
+    def __init__(
+        self,
+        config: ShadowAIWatchConfig,
+        *,
+        with_polling: bool = True,
+        terminal: bool = True,
+    ):
+        self._config = config
+
+        # Known and ignored AI vendor lists — known is seeded from
+        # LLM_PROVIDER_DOMAINS on first run; ignored is empty by default.
+        self._vendors = VendorStore(
+            known_path=config.known_vendors_file,
+            ignored_path=config.ignored_vendors_file,
+            seed_known=config.provider_domains,
+        )
+        self._vendors.load()
+
+        self._dns = DnsResolver(
+            self._provider_dict_from_vendors(), config.dns_interval
+        )
+        self._scanners: list[DiscoveryBackend] = []
+        # ProcNetScanner is the polling baseline. CLI mode selection picks
+        # whether to enable it; SNI/eBPF backends are added via add_scanner
+        # before run() is called.
+        if with_polling:
+            self._scanners.append(ProcNetScanner(self._dns, self._vendors))
+        self._scanner_lock = threading.Lock()  # guards _seen_agents fan-in across threads
+
+        self._sinks: list = []
+        self._envelope_builder: EnvelopeBuilder | None = None
+        host_info = HostInfo.collect()
+        self._envelope_builder = EnvelopeBuilder(host_info)
+
+        if config.export.endpoint_url:
+            http_queue = ExportQueue(
+                max_size=config.export.queue_size,
+                spool_file=config.export.spool_file,
+                spool_max_size=config.export.spool_max_size,
+            )
+            self._sinks.append(
+                _QueueSink(
+                    http_queue,
+                    ExportWorker(
+                        queue=http_queue,
+                        endpoint_url=config.export.endpoint_url,
+                        api_key=config.export.api_key,
+                        ca_bundle=config.export.ca_bundle,
+                        verify_tls=config.export.verify_tls,
+                        batch_size=config.export.batch_size,
+                        batch_interval=config.export.batch_interval,
+                        connect_timeout=config.export.connect_timeout,
+                        retry_max_interval=config.export.retry_max_interval,
+                    ),
+                )
+            )
+
+        if config.export.export_file:
+            file_queue = ExportQueue(
+                max_size=config.export.queue_size,
+                spool_file=None,  # file sink writes locally; no separate spool needed
+                spool_max_size=config.export.spool_max_size,
+            )
+            self._sinks.append(
+                _QueueSink(
+                    file_queue,
+                    FileExportWorker(
+                        queue=file_queue,
+                        output_path=config.export.export_file,
+                        batch_size=config.export.batch_size,
+                        batch_interval=config.export.batch_interval,
+                    ),
+                )
+            )
+
+        if terminal:
+            self._sinks.append(TerminalSink())
+
+        on_write = self._fanout_envelope if self._sinks else None
+
+        self._event_log = EventLog(
+            config.log_file,
+            max_size=config.max_log_size,
+            dedup_max=config.dedup_max_entries,
+            on_write=on_write,
+            envelope_builder=self._envelope_builder,
+        )
+        self._agents: dict[tuple[int, int], AgentState] = {}
+        self._stop = threading.Event()
+        self._privileges = Privileges.detect()
+
+    def _provider_dict_from_vendors(self) -> dict[str, list[str]]:
+        """Map of vendor→domains for DnsResolver.
+
+        Wildcarded known-vendor entries are skipped because
+        socket.getaddrinfo can't resolve globs; they're still matched by
+        the SNI backend.
+        """
+        result: dict[str, list[str]] = {}
+        for vendor in self._vendors.list_known():
+            if any(ch in vendor.domain_pattern for ch in "*?["):
+                continue
+            result.setdefault(vendor.name, []).append(vendor.domain_pattern)
+        return result
+
+    def add_scanner(self, backend: DiscoveryBackend) -> None:
+        """Register an additional discovery backend before run() starts.
+
+        Backends are concurrent: polling fires from the main loop in
+        scan_once(), event-driven backends call back into _on_agent_found
+        from their own threads. _on_agent_found's identity-set check plus
+        each backend's own _seen_agents prevent duplicate discovery events.
+        """
+        self._scanners.append(backend)
+
+    @property
+    def vendors(self) -> VendorStore:
+        return self._vendors
+
+    def _fanout_envelope(self, envelope: dict):
+        for sink in self._sinks:
+            try:
+                sink.handle(envelope)
+            except Exception:
+                log.warning("sink %s failed", type(sink).__name__, exc_info=True)
+
+    def run(self):
+        self._setup_signals()
+        self._config.ensure_dirs()
+        self._event_log.open()
+
+        for sink in self._sinks:
+            try:
+                sink.start()
+            except Exception as e:
+                log.error("Failed to start sink %s: %s", type(sink).__name__, e)
+
+        backend_names = [type(b).__name__ for b in self._scanners]
+        print(f"shadowai_watch v{__import__('shadowai_watch').__version__} — backends: {', '.join(backend_names)}")
+        if len(self._scanners) == 1 and isinstance(self._scanners[0], ProcNetScanner):
+            interval = self._config.scan_interval
+            print(
+                f"NOTE: polling backend only (scan interval {interval}s).\n"
+                f"      TLS connections shorter than ~{interval}s (failed-auth POSTs, "
+                "fast 4xx replies) can fall entirely between polls and be missed.\n"
+                "      For guaranteed capture of every connection, enable a kernel-side backend:\n"
+                "        sudo setcap cap_net_raw=eip $(readlink -f $(which python3))  # SNI backend\n"
+                "        sudo python3 -m shadowai_watch watch --mode ebpf                # eBPF backend\n"
+                "      COMMAND events only fire when an agent SPAWNS A CHILD PROCESS. "
+                "Agents that make HTTP calls inline (e.g. via requests/openai SDKs) emit none."
+            )
+        self._privileges.print_report()
+        print(f"Audit log: {self._config.log_file} (always appending)")
+        if self._config.export.endpoint_url:
+            print(f"Dashboard export: {self._config.export.endpoint_url}")
+        if self._config.export.export_file:
+            print(f"File export: {self._config.export.export_file}")
+
+        # Start event-driven backends (SNI sniffer, eBPF probe). They call
+        # _on_agent_found directly from their own threads. Backends that
+        # fail to start are removed from the live list; if that leaves us
+        # with nothing, abort — running with no scanners would be silent.
+        live: list[DiscoveryBackend] = []
+        for backend in self._scanners:
+            start_fn = getattr(backend, "start", None)
+            if start_fn is not None and not isinstance(backend, ProcNetScanner):
+                try:
+                    start_fn(self._on_agent_found_safe)
+                except Exception as e:
+                    log.error("Failed to start %s: %s", type(backend).__name__, e)
+                    print(
+                        f"ERROR: {type(backend).__name__} failed to start: {e}",
+                        flush=True,
+                    )
+                    continue
+            live.append(backend)
+        self._scanners = live
+        if not self._scanners:
+            print(
+                "FATAL: no discovery backend is running; aborting.",
+                flush=True,
+            )
+            self._stop.set()
+            return
+
+        print("Resolving LLM provider domains...")
+        self._dns.resolve_all()
+        print(f"Tracking {self._dns.ip_count} IPs across {len(self._config.provider_domains)} providers")
+        for provider, ips in sorted(self._dns.get_ips_by_provider().items()):
+            print(f"  {provider}: {', '.join(sorted(ips))}")
+        print("Watching for AI agent connections...\n")
+
+        try:
+            self._main_loop()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            self._shutdown()
+
+    def _main_loop(self):
+        while not self._stop.is_set():
+            t0 = time.monotonic()
+
+            self._dns.maybe_refresh()
+            self._discovery_scan()
+            self._monitor_agents()
+            self._check_agent_exits()
+
+            elapsed = time.monotonic() - t0
+            sleep_time = max(0, self._config.scan_interval - elapsed)
+            self._stop.wait(sleep_time)
+
+    def _discovery_scan(self):
+        for backend in self._scanners:
+            scan_fn = getattr(backend, "scan_once", None)
+            if scan_fn is None:
+                continue
+            try:
+                discovered = scan_fn()
+            except Exception as e:
+                log.warning("scan_once failed for %s: %s", type(backend).__name__, e)
+                continue
+            for proc_info, provider, domain in discovered:
+                self._on_agent_found(proc_info, provider, domain)
+
+    def _on_agent_found_safe(self, proc_info: ProcessInfo, provider: str, domain: str):
+        """Thread-safe entry point for event-driven backends."""
+        with self._scanner_lock:
+            self._on_agent_found(proc_info, provider, domain)
+
+    def _on_agent_found(self, proc_info: ProcessInfo, provider: str, domain: str):
+        if proc_info.identity in self._agents:
+            return
+
+        agent = TrackedAgent(root=proc_info, provider=provider, domain=domain)
+        state = AgentState(agent, self._config)
+        self._agents[proc_info.identity] = state
+
+        event = AuditEvent(
+            timestamp=AuditEvent.now(),
+            event_type=EventType.AGENT_DISCOVERED,
+            agent_pid=proc_info.pid,
+            agent_start_time=proc_info.start_time,
+            data={
+                "agent_cmdline": proc_info.cmdline,
+                "agent_exe": proc_info.exe_path,
+                "agent_cwd": proc_info.cwd,
+                "agent_uid": proc_info.uid,
+                "llm_provider": provider,
+                "llm_domain": domain,
+            },
+        )
+        self._event_log.write(event)
+
+    def _monitor_agents(self):
+        for identity, state in list(self._agents.items()):
+            agent_uid = state.agent.root.uid
+
+            # Command monitoring
+            cmd_events, exit_events = state.command_monitor.scan()
+            for event in cmd_events:
+                event.data["agent_uid"] = agent_uid
+                event.data["process_tree_depth"] = self._tree_depth(
+                    state, event.data.get("process_pid")
+                )
+                self._event_log.write(event)
+
+            # File monitoring
+            inotify_events = state.inotify.read_events()
+            for ie in inotify_events:
+                event = AuditEvent(
+                    timestamp=AuditEvent.now(),
+                    event_type=EventType.FILE_MODIFIED,
+                    agent_pid=state.agent.root.pid,
+                    agent_start_time=state.agent.root.start_time,
+                    data={
+                        "path": ie.path,
+                        "operation": ie.operation,
+                        "agent_uid": agent_uid,
+                    },
+                )
+                self._event_log.write(event)
+
+            # Also watch cwds of new child processes
+            for pid in state.tree.pids:
+                proc = state.tree.get_process(pid)
+                if proc and proc.cwd and proc.cwd != state.agent.root.cwd:
+                    state.inotify.add_watch(proc.cwd)
+
+            # Network monitoring
+            net_events = state.network_monitor.scan(
+                state.agent.root.pid,
+                state.agent.root.start_time,
+                state.tree.pids,
+            )
+            for event in net_events:
+                event.data["agent_uid"] = agent_uid
+                event.data["process_tree_depth"] = self._tree_depth(
+                    state, event.data.get("process_pid")
+                )
+                self._event_log.write(event)
+
+    @staticmethod
+    def _tree_depth(state: AgentState, child_pid: int | None) -> int:
+        if child_pid is None:
+            return 0
+        depth = 0
+        current_pid = child_pid
+        root_pid = state.agent.root.pid
+        visited = set()
+        while current_pid and current_pid != root_pid and current_pid not in visited:
+            visited.add(current_pid)
+            proc = state.tree.get_process(current_pid)
+            if proc is None:
+                break
+            current_pid = proc.ppid
+            depth += 1
+        return depth
+
+    def _check_agent_exits(self):
+        now = time.monotonic()
+        to_remove = []
+
+        for identity, state in self._agents.items():
+            if state.tree.is_root_alive():
+                state.grace_deadline = None
+                continue
+
+            if state.grace_deadline is None:
+                state.grace_deadline = now + self._config.grace_period
+                log.info("Agent PID %d exited, grace period started", identity[0])
+                continue
+
+            if now >= state.grace_deadline:
+                to_remove.append(identity)
+
+        for identity in to_remove:
+            state = self._agents.pop(identity)
+            duration = time.time() - state.agent.discovered_at
+            event = AuditEvent(
+                timestamp=AuditEvent.now(),
+                event_type=EventType.AGENT_EXITED,
+                agent_pid=identity[0],
+                agent_start_time=identity[1],
+                data={
+                    "duration_seconds": round(duration, 1),
+                    "total_events": self._event_log.event_count,
+                },
+            )
+            self._event_log.write(event)
+            state.teardown()
+            for backend in self._scanners:
+                forget_fn = getattr(backend, "forget_agent", None)
+                if forget_fn is not None:
+                    forget_fn(identity)
+
+    def _shutdown(self):
+        log.info("Shutting down...")
+        for backend in self._scanners:
+            stop_fn = getattr(backend, "stop", None)
+            if stop_fn is not None and not isinstance(backend, ProcNetScanner):
+                try:
+                    stop_fn()
+                except Exception as e:
+                    log.warning("stop() failed for %s: %s", type(backend).__name__, e)
+        for sink in self._sinks:
+            try:
+                sink.stop()
+            except Exception as e:
+                log.warning("Failed to stop sink %s: %s", type(sink).__name__, e)
+        for state in self._agents.values():
+            state.teardown()
+        self._event_log.close()
+        print(f"\nShutdown complete. {self._event_log.event_count} events logged.")
+
+    def _setup_signals(self):
+        def handler(signum, frame):
+            self._stop.set()
+
+        signal.signal(signal.SIGINT, handler)
+        signal.signal(signal.SIGTERM, handler)

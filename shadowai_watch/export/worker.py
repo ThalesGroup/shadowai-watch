@@ -1,0 +1,140 @@
+from __future__ import annotations
+
+import json
+import logging
+import ssl
+import threading
+import time
+import urllib.request
+import uuid
+from typing import Any
+
+from shadowai_watch import __version__
+from shadowai_watch.export.queue import ExportQueue
+
+log = logging.getLogger(__name__)
+
+
+class ExportWorker:
+    def __init__(
+        self,
+        queue: ExportQueue,
+        endpoint_url: str,
+        api_key: str = "",
+        ca_bundle: str | None = None,
+        verify_tls: bool = True,
+        batch_size: int = 50,
+        batch_interval: float = 2.0,
+        connect_timeout: float = 10.0,
+        retry_max_interval: float = 60.0,
+    ):
+        self._queue = queue
+        self._endpoint_url = endpoint_url
+        self._api_key = api_key
+        self._ca_bundle = ca_bundle
+        self._verify_tls = verify_tls
+        self._batch_size = batch_size
+        self._batch_interval = batch_interval
+        self._connect_timeout = connect_timeout
+        self._retry_max_interval = retry_max_interval
+
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._consecutive_failures = 0
+        self._ssl_ctx: ssl.SSLContext | None = None
+
+    def start(self):
+        self._ssl_ctx = self._build_ssl_context()
+        self._queue.load_spool()
+
+        self._thread = threading.Thread(
+            target=self._run,
+            name="export-worker",
+            daemon=True,
+        )
+        self._thread.start()
+        log.info("Export worker started -> %s", self._endpoint_url)
+
+    def stop(self, timeout: float = 5.0):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=timeout)
+
+        spooled = self._queue.spool_remaining()
+        if spooled:
+            log.info("Spooled %d remaining events to disk on shutdown", spooled)
+
+    def _run(self):
+        while not self._stop.is_set():
+            batch = self._queue.drain_batch(
+                max_items=self._batch_size,
+                timeout=self._batch_interval,
+            )
+            if not batch:
+                continue
+
+            if self._send_batch(batch):
+                self._consecutive_failures = 0
+            else:
+                self._queue.spool_batch(batch)
+                self._consecutive_failures += 1
+                self._backoff()
+
+    def _send_batch(self, batch: list[dict[str, Any]]) -> bool:
+        body = json.dumps(
+            {
+                "batch_id": str(uuid.uuid4()),
+                "batch_size": len(batch),
+                "events": batch,
+            },
+            default=str,
+        ).encode("utf-8")
+
+        req = urllib.request.Request(
+            self._endpoint_url,
+            data=body,
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": f"shadowai-watch/{__version__}",
+            },
+            method="POST",
+        )
+        if self._api_key:
+            req.add_header("Authorization", f"Bearer {self._api_key}")
+
+        try:
+            resp = urllib.request.urlopen(
+                req,
+                context=self._ssl_ctx,
+                timeout=self._connect_timeout,
+            )
+            success = 200 <= resp.status < 300
+            resp.close()
+            if success:
+                log.debug("Exported batch of %d events", len(batch))
+            else:
+                log.warning("Export got HTTP %d", resp.status)
+            return success
+        except Exception as e:
+            log.warning("Export failed: %s", e)
+            return False
+
+    def _backoff(self):
+        if self._consecutive_failures <= 1:
+            return
+        delay = min(
+            2 ** (self._consecutive_failures - 2),
+            self._retry_max_interval,
+        )
+        log.debug("Export backoff: %.1fs (failure #%d)", delay, self._consecutive_failures)
+        self._stop.wait(delay)
+
+    def _build_ssl_context(self) -> ssl.SSLContext:
+        ctx = ssl.create_default_context()
+        if self._ca_bundle:
+            ctx.load_verify_locations(self._ca_bundle)
+        if not self._verify_tls:
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            log.warning("TLS verification disabled for export endpoint")
+        return ctx
