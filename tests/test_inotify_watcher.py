@@ -1,7 +1,30 @@
 import os
 import tempfile
 
+import pytest
+
 from shadowai_watch.monitoring.inotify_watcher import InotifyWatcher
+
+
+def _inotify_available() -> bool:
+    """Return True iff we can install at least one inotify watch on this host.
+
+    Hosts near their `fs.inotify.max_user_watches` limit will fail with ENOSPC
+    on `inotify_add_watch`. In that state, none of these tests can pass — skip
+    them cleanly rather than reporting a false-positive failure.
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        w = InotifyWatcher()
+        try:
+            return w.add_watch(tmpdir) is not None
+        finally:
+            w.close()
+
+
+@pytest.fixture(autouse=True)
+def _skip_when_inotify_saturated():
+    if not _inotify_available():
+        pytest.skip("host inotify watch limit is saturated")
 
 
 class TestInotifyWatcher:

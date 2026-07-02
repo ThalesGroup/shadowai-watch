@@ -1,0 +1,327 @@
+import json
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+from shadowai_watch.cli import main
+from shadowai_watch.config import LLM_PROVIDER_DOMAINS
+from shadowai_watch.models import ProcessInfo
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    """Isolate `~/.shadowai_watch/` under a tmpdir for every CLI test."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    for var in (
+        "SHADOWAI_WATCH_EXPORT_URL",
+        "SHADOWAI_WATCH_EXPORT_API_KEY",
+        "SHADOWAI_WATCH_EXPORT_CA_BUNDLE",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    return tmp_path
+
+
+def _run(args, **kwargs):
+    return CliRunner().invoke(main, args, catch_exceptions=False, **kwargs)
+
+
+class TestDomains:
+    def test_lists_seed_providers(self, home):
+        result = _run(["domains"])
+        assert result.exit_code == 0
+        for provider in LLM_PROVIDER_DOMAINS:
+            assert provider in result.output
+
+
+class TestScan:
+    def test_empty_result(self, home, monkeypatch):
+        from shadowai_watch.discovery import proc_scanner, dns_resolver
+        monkeypatch.setattr(dns_resolver.DnsResolver, "resolve_all", lambda self: None)
+        monkeypatch.setattr(proc_scanner.ProcNetScanner, "scan_once", lambda self: [])
+        result = _run(["scan"])
+        assert result.exit_code == 0
+        assert "No AI agent processes detected." in result.output
+
+    def _one_hit(self):
+        info = ProcessInfo(
+            pid=4242, ppid=1, uid=1000, comm="curl",
+            cmdline=["curl", "https://api.openai.com/v1"],
+            exe_path="/usr/bin/curl", cwd="/tmp", start_time=99999,
+        )
+        return [(info, "openai", "api.openai.com")]
+
+    def test_table_format(self, home, monkeypatch):
+        from shadowai_watch.discovery import proc_scanner, dns_resolver
+        monkeypatch.setattr(dns_resolver.DnsResolver, "resolve_all", lambda self: None)
+        monkeypatch.setattr(
+            proc_scanner.ProcNetScanner, "scan_once",
+            lambda self: TestScan._one_hit(self),
+        )
+        result = _run(["scan", "--format", "table"])
+        assert result.exit_code == 0
+        assert "PID" in result.output and "PROVIDER" in result.output
+        assert "4242" in result.output
+        assert "openai" in result.output
+        assert "api.openai.com" in result.output
+
+    def test_json_format(self, home, monkeypatch):
+        from shadowai_watch.discovery import proc_scanner, dns_resolver
+        monkeypatch.setattr(dns_resolver.DnsResolver, "resolve_all", lambda self: None)
+        monkeypatch.setattr(
+            proc_scanner.ProcNetScanner, "scan_once",
+            lambda self: TestScan._one_hit(self),
+        )
+        result = _run(["scan", "--format", "json"])
+        assert result.exit_code == 0
+        parsed = [json.loads(l) for l in result.output.strip().split("\n") if l]
+        assert len(parsed) == 1
+        assert parsed[0]["pid"] == 4242
+        assert parsed[0]["provider"] == "openai"
+
+
+class TestLog:
+    def _seed(self, path: Path, entries):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w") as f:
+            for entry in entries:
+                f.write(json.dumps(entry) + "\n")
+
+    def test_missing_log_file(self, home):
+        result = _run(["--log-file", str(home / "does-not-exist.jsonl"), "log"])
+        assert result.exit_code == 0
+        assert "No audit log found at" in result.output
+        assert "does-not-exist.jsonl" in result.output
+
+    def test_filter_by_agent_pid(self, home):
+        log_path = home / "audit.jsonl"
+        self._seed(log_path, [
+            {"event": {"event_type": "command_executed", "agent_pid": 111, "timestamp": "2026-01-01T00:00:00.000Z"}},
+            {"event": {"event_type": "command_executed", "agent_pid": 222, "timestamp": "2026-01-01T00:00:00.000Z"}},
+        ])
+        result = _run([
+            "--log-file", str(log_path), "log", "--agent-pid", "222",
+        ])
+        assert result.exit_code == 0
+        lines = [json.loads(l) for l in result.output.strip().split("\n") if l]
+        assert len(lines) == 1
+        assert lines[0]["event"]["agent_pid"] == 222
+
+    def test_filter_by_event_type(self, home):
+        log_path = home / "audit.jsonl"
+        self._seed(log_path, [
+            {"event": {"event_type": "command_executed", "agent_pid": 111, "timestamp": "2026-01-01T00:00:00.000Z"}},
+            {"event": {"event_type": "network_connection", "agent_pid": 111, "timestamp": "2026-01-01T00:00:00.000Z"}},
+        ])
+        result = _run([
+            "--log-file", str(log_path),
+            "log", "--event-type", "network_connection",
+        ])
+        lines = [json.loads(l) for l in result.output.strip().split("\n") if l]
+        assert len(lines) == 1
+        assert lines[0]["event"]["event_type"] == "network_connection"
+
+    def test_table_format(self, home):
+        log_path = home / "audit.jsonl"
+        self._seed(log_path, [
+            {"event": {
+                "event_type": "command_executed", "agent_pid": 111,
+                "timestamp": "2026-01-01T12:34:56.789Z",
+                "process_cmdline": ["ls", "-la"],
+            }},
+        ])
+        result = _run([
+            "--log-file", str(log_path), "log", "--format", "table",
+        ])
+        assert result.exit_code == 0
+        assert "command_executed" in result.output
+        assert "111" in result.output
+        assert "ls -la" in result.output
+
+    def test_malformed_lines_are_skipped(self, home):
+        log_path = home / "audit.jsonl"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(log_path, "w") as f:
+            f.write("this is not json\n")
+            f.write(json.dumps({
+                "event": {
+                    "event_type": "command_executed",
+                    "agent_pid": 111,
+                    "timestamp": "2026-01-01T00:00:00.000Z",
+                }
+            }) + "\n")
+        result = _run(["--log-file", str(log_path), "log"])
+        assert result.exit_code == 0
+        # Only the valid line survives.
+        emitted = [l for l in result.output.strip().split("\n") if l.strip()]
+        assert len(emitted) == 1
+        json.loads(emitted[0])
+
+
+class TestExportStatus:
+    def test_missing_spool_file(self, home):
+        result = _run(["export-status"])
+        assert result.exit_code == 0
+        assert "No spool file found." in result.output
+
+    def test_with_spool_file(self, home):
+        spool = home / ".shadowai_watch" / "export_spool.jsonl"
+        spool.parent.mkdir(parents=True, exist_ok=True)
+        with open(spool, "w") as f:
+            f.write('{"a":1}\n{"a":2}\n{"a":3}\n')
+        result = _run(["export-status"])
+        assert result.exit_code == 0
+        assert "Pending events: 3" in result.output
+        assert "Spool size:" in result.output
+
+
+class TestExportReplay:
+    def test_missing_source(self, home):
+        result = _run([
+            "export-replay",
+            "--url", "http://localhost/",
+            "--from-log", str(home / "no-such-file.jsonl"),
+        ])
+        assert result.exit_code == 0
+        assert "Source file not found:" in result.output
+
+    def test_url_required(self, home):
+        result = _run(["export-replay"])
+        assert result.exit_code == 2  # click UsageError
+
+    def test_queues_valid_events_skips_flat_lines(self, home, monkeypatch):
+        log_path = home / "audit.jsonl"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(log_path, "w") as f:
+            # flat / pre-envelope line — should be skipped
+            f.write(json.dumps({"event_type": "command_executed"}) + "\n")
+            # malformed
+            f.write("not json\n")
+            # valid envelope
+            f.write(json.dumps({"schema_version": "1.0", "event": {"event_type": "x"}}) + "\n")
+            f.write(json.dumps({"schema_version": "1.0", "event": {"event_type": "y"}}) + "\n")
+
+        # Stub ExportQueue + ExportWorker so we don't hit the network.
+        from shadowai_watch import cli as cli_mod
+
+        class FakeQueue:
+            def __init__(self, **_): self.items = []
+            def enqueue(self, envelope): self.items.append(envelope)
+            def pending_count(self): return 0
+
+        class FakeWorker:
+            def __init__(self, **_): pass
+            def start(self): pass
+            def stop(self): pass
+
+        monkeypatch.setattr(cli_mod, "ExportQueue", FakeQueue, raising=False)
+        monkeypatch.setattr(cli_mod, "ExportWorker", FakeWorker, raising=False)
+        # cli.py imports ExportQueue/ExportWorker inside the function — patch
+        # them at their source module instead.
+        from shadowai_watch.export import queue as queue_mod, worker as worker_mod
+        monkeypatch.setattr(queue_mod, "ExportQueue", FakeQueue)
+        monkeypatch.setattr(worker_mod, "ExportWorker", FakeWorker)
+
+        result = _run([
+            "--log-file", str(log_path),
+            "export-replay",
+            "--url", "http://example.invalid/",
+        ])
+        assert result.exit_code == 0
+        assert "Queued 2 events for replay." in result.output
+        assert "Replay complete. 2 events sent." in result.output
+
+
+class TestVendors:
+    def test_list_default_seed(self, home):
+        result = _run(["vendors", "list"])
+        assert result.exit_code == 0
+        assert "openai" in result.output
+        assert "api.openai.com" in result.output
+
+    def test_list_json_format(self, home):
+        result = _run(["vendors", "list", "--format", "json"])
+        assert result.exit_code == 0
+        entries = [json.loads(l) for l in result.output.strip().split("\n") if l]
+        assert any(e["name"] == "openai" for e in entries)
+
+    def test_add_and_remove_roundtrip(self, home):
+        add = _run([
+            "vendors", "add", "acme", "api.acme.com",
+            "--cmdline", "python*",
+        ])
+        assert add.exit_code == 0
+        assert "Added known vendor: acme" in add.output
+
+        listed = _run(["vendors", "list", "--format", "json"])
+        entries = [json.loads(l) for l in listed.output.strip().split("\n") if l]
+        acme = [e for e in entries if e["name"] == "acme"]
+        assert len(acme) == 1
+        assert acme[0]["domain_pattern"] == "api.acme.com"
+        assert acme[0]["cmdline_pattern"] == "python*"
+
+        rm = _run(["vendors", "remove", "acme"])
+        assert rm.exit_code == 0
+        assert "Removed 1 entry." in rm.output
+
+        listed_after = _run(["vendors", "list", "--format", "json"])
+        entries2 = [json.loads(l) for l in listed_after.output.strip().split("\n") if l]
+        assert not any(e["name"] == "acme" for e in entries2)
+
+
+class TestIgnore:
+    def test_add_list_remove(self, home):
+        add = _run(["ignore", "add", "*.telemetry.example"])
+        assert add.exit_code == 0
+        assert "Added ignored vendor: *.telemetry.example" in add.output
+
+        listed = _run(["ignore", "list", "--format", "json"])
+        entries = [json.loads(l) for l in listed.output.strip().split("\n") if l]
+        assert any(e["domain_pattern"] == "*.telemetry.example" for e in entries)
+
+        rm = _run(["ignore", "remove", "*.telemetry.example"])
+        assert rm.exit_code == 0
+        assert "Removed 1 entry." in rm.output
+
+
+class TestVendorExportImport:
+    def test_export_to_stdout(self, home):
+        result = _run(["export-vendors"])
+        assert result.exit_code == 0
+        payload = json.loads(result.output)
+        assert "known_vendors" in payload and "ignored_vendors" in payload
+        assert any(v["name"] == "openai" for v in payload["known_vendors"])
+
+    def test_export_to_file_then_import(self, home, tmp_path):
+        # Seed some entries in the source HOME.
+        _run(["vendors", "add", "custom", "api.custom.example"])
+        _run(["ignore", "add", "*.noisy.example"])
+
+        out_file = tmp_path / "vendors_dump.json"
+        exp = _run(["export-vendors", "--out", str(out_file)])
+        assert exp.exit_code == 0
+        assert f"Exported vendors to {out_file}" in exp.output
+        payload = json.loads(out_file.read_text())
+        assert any(v["name"] == "custom" for v in payload["known_vendors"])
+
+        # Import back with --replace so the counts match exactly.
+        imp = _run([
+            "import-vendors", str(out_file), "--replace",
+        ])
+        assert imp.exit_code == 0
+        assert "replaced with" in imp.output
+        assert "known" in imp.output
+
+    def test_import_missing_file_exits_two(self, home):
+        result = _run(["import-vendors", "/nonexistent/vendors.json"])
+        assert result.exit_code == 2  # click.Path(exists=True)
+
+
+class TestMainFlags:
+    def test_log_file_override_reflected(self, home, tmp_path):
+        # --log-file must override the default ~/.shadowai_watch/audit.jsonl.
+        custom_log = tmp_path / "custom" / "elsewhere.jsonl"
+        result = _run(["--log-file", str(custom_log), "log"])
+        assert result.exit_code == 0
+        assert str(custom_log) in result.output
