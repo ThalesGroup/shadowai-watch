@@ -48,8 +48,9 @@ def main(ctx, log_file, verbose, quiet):
 @click.option("--export-ca-bundle", default=None, help="CA bundle for export TLS")
 @click.option("--export-batch-size", type=int, default=None, help="Events per export batch")
 @click.option("--export-no-tls-verify", is_flag=True, help="Disable TLS verification for export")
-@click.option("--export-file", type=click.Path(), default=None, help="Also write export envelopes to a JSONL file (can run alongside --dashboard-url)")
-@click.option("--dashboard-url", default=None, help="Dashboard ingest URL (HTTP POST batches; same wire as --export-url, see docs/DASHBOARD_PROTOCOL.md)")
+@click.option("--export-file", type=click.Path(), default=None, help="Also write export envelopes to a JSONL file (can run alongside --dashboard-host)")
+@click.option("--dashboard-host", default=None, help="Dashboard host as HOST:PORT (e.g. 172.31.13.7:8000). Assumes http:// and /api/ingest/events/batch.")
+@click.option("--dashboard-url", default=None, help="Full dashboard ingest URL. Use instead of --dashboard-host for custom scheme/path.")
 @click.option("--dashboard-api-key", default=None, help="Dashboard bearer token (prefer env var SHADOWAI_WATCH_EXPORT_API_KEY)")
 @click.option("--dashboard-no-tls-verify", is_flag=True, help="Disable TLS verification for dashboard endpoint")
 @click.option("--no-terminal", is_flag=True, help="Suppress colored per-event terminal output")
@@ -57,7 +58,7 @@ def main(ctx, log_file, verbose, quiet):
 def watch(ctx, mode, interval, dns_interval, watch_depth,
           export_url, export_api_key, export_ca_bundle, export_batch_size,
           export_no_tls_verify, export_file,
-          dashboard_url, dashboard_api_key, dashboard_no_tls_verify,
+          dashboard_host, dashboard_url, dashboard_api_key, dashboard_no_tls_verify,
           no_terminal):
     """Start discovery and monitoring (main mode).
 
@@ -71,6 +72,9 @@ def watch(ctx, mode, interval, dns_interval, watch_depth,
     config.watch_depth = watch_depth
 
     # --dashboard-* are aliases for --export-* targeting the dashboard endpoint.
+    if dashboard_host:
+        config.export.endpoint_url = f"http://{dashboard_host}/api/ingest/events/batch"
+        config.export.enabled = True
     if dashboard_url:
         config.export.endpoint_url = dashboard_url
         config.export.enabled = True
