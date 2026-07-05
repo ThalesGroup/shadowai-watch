@@ -19,12 +19,21 @@ from shadowai_watch.export.terminal_sink import TerminalSink
 from shadowai_watch.export.worker import ExportWorker
 from shadowai_watch.models import AuditEvent, EventType, ProcessInfo, TrackedAgent
 from shadowai_watch.monitoring.command_monitor import CommandMonitor
+from shadowai_watch.monitoring.ebpf_execve import EbpfExecveProbe
 from shadowai_watch.monitoring.inotify_watcher import InotifyWatcher
 from shadowai_watch.monitoring.network_monitor import NetworkMonitor
 from shadowai_watch.monitoring.process_tree import ProcessTree
+from shadowai_watch.util.proc_helpers import read_ppid
 from shadowai_watch.util.privileges import Privileges
 
 log = logging.getLogger(__name__)
+
+
+def _derive_heartbeat_url(endpoint_url: str) -> str | None:
+    for suffix in ("/api/ingest/events/batch", "/api/ingest/events"):
+        if endpoint_url.endswith(suffix):
+            return endpoint_url[: -len(suffix)] + "/api/ingest/heartbeat"
+    return None
 
 
 class _QueueSink:
@@ -108,6 +117,12 @@ class MonitorOrchestrator:
                 spool_file=config.export.spool_file,
                 spool_max_size=config.export.spool_max_size,
             )
+            heartbeat_url = _derive_heartbeat_url(config.export.endpoint_url)
+            if heartbeat_url is None and config.export.heartbeat_interval > 0:
+                log.info(
+                    "Heartbeat disabled: endpoint %s does not match /api/ingest/events[/batch]",
+                    config.export.endpoint_url,
+                )
             self._sinks.append(
                 _QueueSink(
                     http_queue,
@@ -121,6 +136,9 @@ class MonitorOrchestrator:
                         batch_interval=config.export.batch_interval,
                         connect_timeout=config.export.connect_timeout,
                         retry_max_interval=config.export.retry_max_interval,
+                        heartbeat_url=heartbeat_url,
+                        heartbeat_interval=config.export.heartbeat_interval,
+                        host_id=host_info.host_id,
                     ),
                 )
             )
@@ -158,6 +176,21 @@ class MonitorOrchestrator:
         self._agents: dict[tuple[int, int], AgentState] = {}
         self._stop = threading.Event()
         self._privileges = Privileges.detect()
+        self._ebpf_execve: EbpfExecveProbe | None = None
+
+    def enable_ebpf_execve(self) -> bool:
+        """Wire in the eBPF execve probe. Returns True if it started."""
+        probe = EbpfExecveProbe()
+        if not probe.is_available():
+            return False
+        try:
+            probe.start(on_exec=self._on_ebpf_exec)
+        except Exception as e:
+            log.warning("eBPF execve probe failed to start: %s", e)
+            return False
+        self._ebpf_execve = probe
+        log.info("eBPF execve probe enabled (short-lived subprocess capture)")
+        return True
 
     def _provider_dict_from_vendors(self) -> dict[str, list[str]]:
         """Map of vendor→domains for DnsResolver.
@@ -305,6 +338,8 @@ class MonitorOrchestrator:
         agent = TrackedAgent(root=proc_info, provider=provider, domain=domain)
         state = AgentState(agent, self._config)
         self._agents[proc_info.identity] = state
+        if self._ebpf_execve is not None:
+            self._ebpf_execve.add_pid(proc_info.pid)
 
         event = AuditEvent(
             timestamp=AuditEvent.now(),
@@ -370,6 +405,55 @@ class MonitorOrchestrator:
                 )
                 self._event_log.write(event)
 
+    def _on_ebpf_exec(self, proc_info: ProcessInfo, ppid: int):
+        """Called from EbpfExecveProbe's thread on every exec in a tracked tree."""
+        with self._scanner_lock:
+            root_pid, depth = self._find_owning_agent(proc_info.pid)
+            if root_pid is None:
+                return
+            state = self._find_agent_state(root_pid)
+            if state is None:
+                return
+            event = AuditEvent(
+                timestamp=AuditEvent.now(),
+                event_type=EventType.COMMAND_EXECUTED,
+                agent_pid=state.agent.root.pid,
+                agent_start_time=state.agent.root.start_time,
+                data={
+                    "process_pid": proc_info.pid,
+                    "process_ppid": proc_info.ppid,
+                    "process_cmdline": proc_info.cmdline,
+                    "process_exe": proc_info.exe_path,
+                    "process_cwd": proc_info.cwd,
+                    "agent_uid": state.agent.root.uid,
+                    "process_tree_depth": depth,
+                },
+            )
+            self._event_log.write(event)
+
+    def _find_owning_agent(self, pid: int) -> tuple[int | None, int]:
+        """Walk /proc parent chain up to a tracked agent root; return (root_pid, depth)."""
+        tracked_roots = {ident[0] for ident in self._agents}
+        depth = 0
+        current = pid
+        visited: set[int] = set()
+        while current and current not in visited and depth < 64:
+            if current in tracked_roots:
+                return current, depth
+            visited.add(current)
+            parent = read_ppid(current)
+            if parent is None or parent == current:
+                break
+            current = parent
+            depth += 1
+        return None, 0
+
+    def _find_agent_state(self, root_pid: int) -> AgentState | None:
+        for (pid, _), state in self._agents.items():
+            if pid == root_pid:
+                return state
+        return None
+
     @staticmethod
     def _tree_depth(state: AgentState, child_pid: int | None) -> int:
         if child_pid is None:
@@ -406,6 +490,8 @@ class MonitorOrchestrator:
 
         for identity in to_remove:
             state = self._agents.pop(identity)
+            if self._ebpf_execve is not None:
+                self._ebpf_execve.remove_pid(state.agent.root.pid)
             duration = time.time() - state.agent.discovered_at
             event = AuditEvent(
                 timestamp=AuditEvent.now(),
@@ -426,6 +512,11 @@ class MonitorOrchestrator:
 
     def _shutdown(self):
         log.info("Shutting down...")
+        if self._ebpf_execve is not None:
+            try:
+                self._ebpf_execve.stop()
+            except Exception as e:
+                log.warning("stop() failed for eBPF execve probe: %s", e)
         for backend in self._scanners:
             stop_fn = getattr(backend, "stop", None)
             if stop_fn is not None and not isinstance(backend, ProcNetScanner):

@@ -217,6 +217,32 @@ period).
 
 ---
 
+## 5A. Heartbeat endpoint
+
+In addition to the event ingest endpoints, the exporter posts a periodic
+liveness signal:
+
+- **Endpoint.** `POST <base>/api/ingest/heartbeat`, derived by replacing the
+  event-ingest suffix (`/api/ingest/events/batch` or `/api/ingest/events`) in
+  the configured export URL. A custom `--dashboard-url` that doesn't match
+  either suffix disables the heartbeat with an info log line.
+- **Cadence.** Every `--heartbeat-interval` seconds (default 30 s;
+  configurable via `SHADOWAI_WATCH_HEARTBEAT_INTERVAL` or the flag). 0
+  disables. The dashboard should treat a machine as disconnected after
+  ~2× the interval with no heartbeat received.
+- **Request body.**
+  ```json
+  {"host_id": "8f1c4f0e9e7d4c0b9a83b5f2e1d4c8a7"}
+  ```
+  `host_id` is the same stable machine identifier used in envelopes
+  (`host.host_id`).
+- **Headers.** Same as the batch endpoint (`Content-Type: application/json`,
+  `User-Agent: shadowai-watch/<version>`, optional `Authorization: Bearer`).
+- **Response.** `200 OK` on success; non-2xx logs a warning client-side but
+  does NOT spool, does NOT retry, does NOT trigger the batch backoff, and
+  does NOT count toward the exporter's failed-events metric. Heartbeats are
+  best-effort — the next tick will send a fresh one.
+
 ## 6. Delivery semantics
 
 - **At-least-once.** A transient HTTP failure causes the batch to be retried.

@@ -150,6 +150,120 @@ class TestExportWorker:
                 lines = f.readlines()
             assert len(lines) == 3
 
+    def test_heartbeat_sends_host_id(self):
+        class _HbHandler(BaseHTTPRequestHandler):
+            batch_bodies: list = []
+            heartbeat_bodies: list = []
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length))
+                if self.path.endswith("/heartbeat"):
+                    self.__class__.heartbeat_bodies.append(body)
+                else:
+                    self.__class__.batch_bodies.append(body)
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, format, *args):
+                pass
+
+        _HbHandler.batch_bodies = []
+        _HbHandler.heartbeat_bodies = []
+        server, port = _start_server(_HbHandler)
+        try:
+            q = ExportQueue(max_size=100)
+            worker = ExportWorker(
+                queue=q,
+                endpoint_url=f"http://127.0.0.1:{port}/events",
+                heartbeat_url=f"http://127.0.0.1:{port}/heartbeat",
+                heartbeat_interval=0.05,
+                host_id="test-host-abc",
+                batch_interval=0.1,
+            )
+            worker.start()
+
+            import time
+            deadline = time.monotonic() + 3
+            while len(_HbHandler.heartbeat_bodies) < 2 and time.monotonic() < deadline:
+                time.sleep(0.05)
+
+            worker.stop()
+
+            assert len(_HbHandler.heartbeat_bodies) >= 2
+            assert _HbHandler.heartbeat_bodies[0] == {"host_id": "test-host-abc"}
+            assert _HbHandler.batch_bodies == []
+        finally:
+            server.shutdown()
+
+    def test_heartbeat_disabled_when_url_none(self):
+        _CollectingHandler.received = []
+        server, port = _start_server(_CollectingHandler)
+        try:
+            q = ExportQueue(max_size=100)
+            worker = ExportWorker(
+                queue=q,
+                endpoint_url=f"http://127.0.0.1:{port}/events",
+                heartbeat_url=None,
+                heartbeat_interval=0.05,
+                host_id="test-host-abc",
+                batch_interval=0.1,
+            )
+            worker.start()
+
+            import time
+            time.sleep(0.5)
+
+            worker.stop()
+            assert _CollectingHandler.received == []
+        finally:
+            server.shutdown()
+
+    def test_heartbeat_failure_does_not_touch_batch_counters(self):
+        class _MixedHandler(BaseHTTPRequestHandler):
+            batch_bodies: list = []
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", 0))
+                body = self.rfile.read(length)
+                if self.path.endswith("/heartbeat"):
+                    self.send_response(500)
+                else:
+                    self.__class__.batch_bodies.append(json.loads(body))
+                    self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, format, *args):
+                pass
+
+        _MixedHandler.batch_bodies = []
+        server, port = _start_server(_MixedHandler)
+        try:
+            q = ExportQueue(max_size=100)
+            worker = ExportWorker(
+                queue=q,
+                endpoint_url=f"http://127.0.0.1:{port}/events",
+                heartbeat_url=f"http://127.0.0.1:{port}/heartbeat",
+                heartbeat_interval=0.05,
+                host_id="test-host-abc",
+                batch_interval=0.1,
+            )
+            q.enqueue(_envelope(0))
+            worker.start()
+
+            import time
+            deadline = time.monotonic() + 3
+            while not _MixedHandler.batch_bodies and time.monotonic() < deadline:
+                time.sleep(0.05)
+            time.sleep(0.3)
+
+            worker.stop()
+
+            assert worker.sent_events == 1
+            assert worker.failed_events == 0
+        finally:
+            server.shutdown()
+
     def test_stop_spools_remaining(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             spool = Path(tmpdir) / "spool.jsonl"

@@ -27,6 +27,9 @@ class ExportWorker:
         batch_interval: float = 2.0,
         connect_timeout: float = 10.0,
         retry_max_interval: float = 60.0,
+        heartbeat_url: str | None = None,
+        heartbeat_interval: float = 30.0,
+        host_id: str = "",
     ):
         self._queue = queue
         self._endpoint_url = endpoint_url
@@ -37,12 +40,16 @@ class ExportWorker:
         self._batch_interval = batch_interval
         self._connect_timeout = connect_timeout
         self._retry_max_interval = retry_max_interval
+        self._heartbeat_url = heartbeat_url
+        self._heartbeat_interval = heartbeat_interval
+        self._host_id = host_id
 
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._consecutive_failures = 0
         self._failed_events = 0
         self._sent_events = 0
+        self._last_heartbeat = 0.0
         self._ssl_ctx: ssl.SSLContext | None = None
 
     def start(self):
@@ -72,6 +79,7 @@ class ExportWorker:
                 max_items=self._batch_size,
                 timeout=self._batch_interval,
             )
+            self._maybe_heartbeat()
             if not batch:
                 continue
 
@@ -130,6 +138,44 @@ class ExportWorker:
         except Exception as e:
             log.warning("Export failed: %s", e)
             return False
+
+    def _maybe_heartbeat(self):
+        if not self._heartbeat_url or self._heartbeat_interval <= 0:
+            return
+        now = time.monotonic()
+        if now - self._last_heartbeat < self._heartbeat_interval:
+            return
+        self._last_heartbeat = now
+        self._send_heartbeat()
+
+    def _send_heartbeat(self):
+        body = json.dumps({"host_id": self._host_id}).encode("utf-8")
+        req = urllib.request.Request(
+            self._heartbeat_url,
+            data=body,
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": f"shadowai-watch/{__version__}",
+            },
+            method="POST",
+        )
+        if self._api_key:
+            req.add_header("Authorization", f"Bearer {self._api_key}")
+
+        try:
+            resp = urllib.request.urlopen(
+                req,
+                context=self._ssl_ctx,
+                timeout=self._connect_timeout,
+            )
+            success = 200 <= resp.status < 300
+            resp.close()
+            if success:
+                log.debug("Heartbeat sent")
+            else:
+                log.warning("Heartbeat got HTTP %d", resp.status)
+        except Exception as e:
+            log.warning("Heartbeat failed: %s", e)
 
     def _backoff(self):
         if self._consecutive_failures <= 1:

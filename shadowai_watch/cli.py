@@ -53,12 +53,14 @@ def main(ctx, log_file, verbose, quiet):
 @click.option("--dashboard-url", default=None, help="Full dashboard ingest URL. Use instead of --dashboard-host for custom scheme/path.")
 @click.option("--dashboard-api-key", default=None, help="Dashboard bearer token (prefer env var SHADOWAI_WATCH_EXPORT_API_KEY)")
 @click.option("--dashboard-no-tls-verify", is_flag=True, help="Disable TLS verification for dashboard endpoint")
+@click.option("--heartbeat-interval", type=float, default=None, help="Seconds between dashboard heartbeats (0 disables). Default 30s or SHADOWAI_WATCH_HEARTBEAT_INTERVAL.")
 @click.option("--no-terminal", is_flag=True, help="Suppress colored per-event terminal output")
 @click.pass_context
 def watch(ctx, mode, interval, dns_interval, watch_depth,
           export_url, export_api_key, export_ca_bundle, export_batch_size,
           export_no_tls_verify, export_file,
           dashboard_host, dashboard_url, dashboard_api_key, dashboard_no_tls_verify,
+          heartbeat_interval,
           no_terminal):
     """Start discovery and monitoring (main mode).
 
@@ -97,6 +99,8 @@ def watch(ctx, mode, interval, dns_interval, watch_depth,
     if export_file:
         config.export.export_file = Path(export_file)
         config.export.enabled = True
+    if heartbeat_interval is not None:
+        config.export.heartbeat_interval = heartbeat_interval
 
     from shadowai_watch.monitoring.orchestrator import MonitorOrchestrator
     from shadowai_watch.discovery.ebpf_connect import EbpfConnectProbe
@@ -147,6 +151,9 @@ def watch(ctx, mode, interval, dns_interval, watch_depth,
             )
             if not enabled:
                 sys.exit(2)
+
+        if orchestrator.enable_ebpf_execve():
+            enabled.append("ebpf-execve")
 
     if not enabled:
         click.echo(
