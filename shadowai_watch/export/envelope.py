@@ -40,7 +40,7 @@ class EnvelopeBuilder:
                 "host_id": self._host.host_id,
                 "boot_id": self._host.boot_id,
                 "hostname": self._host.hostname,
-                "shadowai_watch_version": __version__,
+                "agent_scope_version": __version__,
             },
             "session_id": self._session_id,
             "agent_session_id": agent_session_id,

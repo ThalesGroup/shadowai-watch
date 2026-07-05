@@ -41,6 +41,8 @@ class ExportWorker:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._consecutive_failures = 0
+        self._failed_events = 0
+        self._sent_events = 0
         self._ssl_ctx: ssl.SSLContext | None = None
 
     def start(self):
@@ -75,10 +77,20 @@ class ExportWorker:
 
             if self._send_batch(batch):
                 self._consecutive_failures = 0
+                self._sent_events += len(batch)
             else:
-                self._queue.spool_batch(batch)
+                spooled = self._queue.spool_batch(batch)
+                self._failed_events += len(batch) - spooled
                 self._consecutive_failures += 1
                 self._backoff()
+
+    @property
+    def sent_events(self) -> int:
+        return self._sent_events
+
+    @property
+    def failed_events(self) -> int:
+        return self._failed_events
 
     def _send_batch(self, batch: list[dict[str, Any]]) -> bool:
         body = json.dumps(

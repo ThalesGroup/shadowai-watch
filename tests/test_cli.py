@@ -211,9 +211,13 @@ class TestExportReplay:
             def pending_count(self): return 0
 
         class FakeWorker:
-            def __init__(self, **_): pass
-            def start(self): pass
+            def __init__(self, **kw): self._queue = kw.get("queue"); self._n = 0
+            def start(self): self._n = len(self._queue.items) if self._queue else 0
             def stop(self): pass
+            @property
+            def sent_events(self): return self._n
+            @property
+            def failed_events(self): return 0
 
         monkeypatch.setattr(cli_mod, "ExportQueue", FakeQueue, raising=False)
         monkeypatch.setattr(cli_mod, "ExportWorker", FakeWorker, raising=False)

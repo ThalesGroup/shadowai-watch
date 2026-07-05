@@ -351,16 +351,18 @@ def export_replay(ctx, url, api_key, source, no_tls_verify):
     worker.start()
 
     import time
-    while export_queue.pending_count() > 0:
+    while worker.sent_events + worker.failed_events < count:
         time.sleep(0.5)
-    time.sleep(2)
 
     worker.stop()
-    remaining = export_queue.pending_count()
-    if remaining:
-        click.echo(f"Warning: {remaining} events could not be delivered.")
-    else:
-        click.echo(f"Replay complete. {count} events sent.")
+    if worker.failed_events:
+        click.echo(
+            f"Replay finished with errors: {worker.sent_events}/{count} sent, "
+            f"{worker.failed_events} dropped (server rejected or unreachable).",
+            err=True,
+        )
+        sys.exit(1)
+    click.echo(f"Replay complete. {worker.sent_events} events sent.")
 
 
 def _vendor_store(ctx) -> "VendorStore":

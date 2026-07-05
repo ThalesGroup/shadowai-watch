@@ -32,7 +32,7 @@ class TestEnvelopeBuilder:
         assert envelope["host"]["boot_id"] == "test-boot-id"
         assert envelope["host"]["hostname"] == "test-host"
         from shadowai_watch import __version__
-        assert envelope["host"]["shadowai_watch_version"] == __version__
+        assert envelope["host"]["agent_scope_version"] == __version__
 
     def test_event_fields_preserved(self):
         builder = EnvelopeBuilder(_host())
