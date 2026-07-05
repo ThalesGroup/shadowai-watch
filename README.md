@@ -48,7 +48,8 @@ Start discovery and monitoring. Events append to the audit log; optional sinks (
 ```
 shadowai-watch watch [--interval 0.2] [--dns-interval 60]
                      [--watch-depth 3]
-                     [--dashboard-url URL --dashboard-api-key KEY]
+                     [--dashboard-host HOST:PORT | --dashboard-url URL]
+                     [--dashboard-api-key KEY]
                      [--export-file PATH]
                      [--no-terminal]
 ```
@@ -136,7 +137,15 @@ Example (from `~/.shadowai_watch/audit.jsonl`):
 
 ### Exporting to a dashboard
 
-Point `shadowai-watch` at any HTTP endpoint that accepts JSON POST batches:
+Point `shadowai-watch` at a dashboard server by `host:port` — the CLI builds `http://HOST:PORT/api/ingest/events/batch` for you:
+
+```bash
+sudo -E shadowai-watch watch --dashboard-host 172.31.13.7:8000
+```
+
+That's it — events start streaming to the dashboard in batches, and the same envelopes still append to `~/.shadowai_watch/audit.jsonl`.
+
+For custom scheme or path (HTTPS, non-default route, bearer auth), use the full URL form:
 
 ```bash
 export SHADOWAI_WATCH_EXPORT_API_KEY=sk-...
