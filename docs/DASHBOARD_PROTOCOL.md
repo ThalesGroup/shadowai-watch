@@ -163,8 +163,9 @@ LLM endpoint.
 | `agent_exe` | string | Resolved `/proc/<pid>/exe`. |
 | `agent_cwd` | string | Working directory at discovery time. |
 | `agent_uid` | integer | Process owner UID. |
-| `llm_provider` | string | Vendor key, e.g. `"openai"`, `"anthropic"`. |
-| `llm_domain` | string | Domain matched, e.g. `"api.openai.com"`. |
+| `llm_provider` | string | Vendor key, e.g. `"openai"`, `"anthropic"`, `"ollama"`. |
+| `llm_domain` | string | For remote vendors, the domain matched, e.g. `"api.openai.com"`. For local runtimes, a synthetic descriptor of the form `"local:<vendor>:<ip>:<port>"`, e.g. `"local:ollama:127.0.0.1:11434"`. |
+| `llm_runtime` | string | `"remote"` when the agent connected to a public provider endpoint; `"local"` when it connected to a locally-hosted runtime (Ollama, LM Studio, llama.cpp server, vLLM, …) on `127.0.0.1` or `::1`. Dashboards can use this to render on-host inference distinctly from external API traffic. |
 
 ### 5.2 `command_executed`
 

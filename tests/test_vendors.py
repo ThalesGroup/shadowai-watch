@@ -9,7 +9,7 @@ import threading
 
 import pytest
 
-from shadowai_watch.config import LLM_PROVIDER_DOMAINS
+from shadowai_watch.config import LLM_PROVIDER_DOMAINS, LOCAL_LLM_RUNTIMES
 from shadowai_watch.discovery.vendors import (
     IgnoredVendor,
     KnownVendor,
@@ -41,6 +41,42 @@ class TestKnownVendor:
         d = KnownVendor(name="x", domain_pattern="*.foo.com").to_dict()
         assert "cmdline_pattern" not in d
         assert d["name"] == "x"
+
+
+class TestLocalKnownVendor:
+    def test_local_matches_by_port(self):
+        v = KnownVendor(name="ollama", local=True, loopback_ports=(11434,))
+        assert v.matches_local(11434)
+        assert not v.matches_local(443)
+
+    def test_local_does_not_match_domain(self):
+        v = KnownVendor(name="ollama", local=True, loopback_ports=(11434,))
+        assert not v.matches("api.anthropic.com", [])
+
+    def test_remote_does_not_match_local(self):
+        v = KnownVendor(name="anthropic", domain_pattern="api.anthropic.com")
+        assert not v.matches_local(11434)
+
+    def test_local_requires_ports(self):
+        with pytest.raises(ValueError):
+            KnownVendor(name="bad", local=True)
+
+    def test_remote_requires_domain(self):
+        with pytest.raises(ValueError):
+            KnownVendor(name="bad")
+
+    def test_serialization_roundtrip(self):
+        v = KnownVendor(name="ollama", local=True, loopback_ports=(11434, 11435))
+        d = v.to_dict()
+        assert d["local"] is True
+        assert d["loopback_ports"] == [11434, 11435]
+        assert "domain_pattern" not in d
+        # Round-trip through the same reader path VendorStore uses.
+        from shadowai_watch.discovery.vendors import _entry_from_dict
+        v2 = _entry_from_dict(json.loads(json.dumps(d)), KnownVendor)
+        assert v2.name == "ollama"
+        assert v2.local is True
+        assert v2.loopback_ports == (11434, 11435)
 
 
 class TestIgnoredVendor:
@@ -150,6 +186,40 @@ class TestVendorStoreCRUD:
         assert store.match_known("api.anthropic.com", ["claude", "code"])
         assert not store.match_known("api.openai.com", ["claude", "code"])
         assert not store.match_known("api.anthropic.com", ["python", "x.py"])
+
+    def test_match_local(self, store_paths):
+        known_path, ignored_path = store_paths
+        store = VendorStore(known_path, ignored_path)
+        store.load()
+        store.add_known(
+            KnownVendor(name="ollama", local=True, loopback_ports=(11434,))
+        )
+        store.add_known(
+            KnownVendor(name="anthropic", domain_pattern="api.anthropic.com")
+        )
+        hit = store.match_local(11434)
+        assert hit is not None and hit.name == "ollama"
+        # Wrong port
+        assert store.match_local(443) is None
+        # Remote-only vendor never matches a local lookup
+        assert store.match_local(11434).name != "anthropic"
+
+    def test_seed_local_persists(self, store_paths):
+        known_path, ignored_path = store_paths
+        store = VendorStore(
+            known_path, ignored_path,
+            seed_known=LLM_PROVIDER_DOMAINS,
+            seed_local=LOCAL_LLM_RUNTIMES,
+        )
+        store.load()
+        names = {e.name for e in store.list_known() if e.local}
+        assert {"ollama", "lmstudio", "vllm"}.issubset(names)
+        # Reload preserves the local flag through the file round-trip.
+        reloaded = VendorStore(known_path, ignored_path)
+        reloaded.load()
+        ollama = next(e for e in reloaded.list_known() if e.name == "ollama")
+        assert ollama.local is True
+        assert ollama.loopback_ports == (11434,)
 
     def test_is_ignored(self, store_paths):
         known_path, ignored_path = store_paths

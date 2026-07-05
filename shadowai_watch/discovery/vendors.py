@@ -35,11 +35,29 @@ def _now_iso() -> str:
 @dataclass
 class KnownVendor:
     name: str
-    domain_pattern: str
+    domain_pattern: str | None = None
     cmdline_pattern: str | None = None
+    local: bool = False
+    loopback_ports: tuple[int, ...] = ()
     added_at: str = field(default_factory=_now_iso)
 
+    def __post_init__(self):
+        # JSONL round-trips tuples as lists; normalize back to tuple.
+        if not isinstance(self.loopback_ports, tuple):
+            self.loopback_ports = tuple(self.loopback_ports)
+        # Local vendors have no DNS surface; remote vendors need a domain.
+        if self.local and not self.loopback_ports:
+            raise ValueError(
+                f"local vendor {self.name!r} must set loopback_ports"
+            )
+        if not self.local and self.domain_pattern is None:
+            raise ValueError(
+                f"remote vendor {self.name!r} must set domain_pattern"
+            )
+
     def matches(self, domain: str, cmdline: list[str]) -> bool:
+        if self.domain_pattern is None:
+            return False
         if not fnmatch.fnmatchcase(domain, self.domain_pattern):
             return False
         if self.cmdline_pattern is None:
@@ -47,10 +65,20 @@ class KnownVendor:
         joined = " ".join(cmdline)
         return fnmatch.fnmatchcase(joined, self.cmdline_pattern)
 
+    def matches_local(self, port: int) -> bool:
+        return self.local and port in self.loopback_ports
+
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
         if d["cmdline_pattern"] is None:
             d.pop("cmdline_pattern")
+        if d["domain_pattern"] is None:
+            d.pop("domain_pattern")
+        if not d["local"]:
+            d.pop("local")
+            d.pop("loopback_ports")
+        else:
+            d["loopback_ports"] = list(d["loopback_ports"])
         return d
 
 
@@ -74,10 +102,12 @@ class VendorStore:
         known_path: Path,
         ignored_path: Path,
         seed_known: dict[str, list[str]] | None = None,
+        seed_local: list[tuple[str, tuple[int, ...]]] | None = None,
     ):
         self._known_path = known_path
         self._ignored_path = ignored_path
         self._seed_known = seed_known or {}
+        self._seed_local = seed_local or []
         self._lock = threading.Lock()
         self._known: list[KnownVendor] = []
         self._ignored: list[IgnoredVendor] = []
@@ -89,7 +119,9 @@ class VendorStore:
             if self._loaded:
                 return
             self._known_path.parent.mkdir(parents=True, exist_ok=True)
-            if not self._known_path.exists() and self._seed_known:
+            if not self._known_path.exists() and (
+                self._seed_known or self._seed_local
+            ):
                 self._seed_known_unlocked()
             self._known = list(_read_jsonl(self._known_path, KnownVendor))
             self._ignored = list(_read_jsonl(self._ignored_path, IgnoredVendor))
@@ -102,11 +134,30 @@ class VendorStore:
                     self._known_path,
                     KnownVendor(name=provider, domain_pattern=domain).to_dict(),
                 )
+        for name, ports in self._seed_local:
+            _append_jsonl(
+                self._known_path,
+                KnownVendor(
+                    name=name, local=True, loopback_ports=tuple(ports)
+                ).to_dict(),
+            )
 
     def match_known(self, domain: str, cmdline: list[str]) -> KnownVendor | None:
         with self._lock:
             for vendor in self._known:
                 if vendor.matches(domain, cmdline):
+                    return vendor
+        return None
+
+    def match_local(self, port: int) -> KnownVendor | None:
+        """Return the local-runtime vendor whose loopback_ports contains `port`.
+
+        Caller is responsible for verifying the flow is loopback — this only
+        checks port membership.
+        """
+        with self._lock:
+            for vendor in self._known:
+                if vendor.matches_local(port):
                     return vendor
         return None
 

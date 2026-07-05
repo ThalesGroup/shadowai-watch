@@ -10,6 +10,7 @@ from shadowai_watch.config import ShadowAIWatchConfig
 from shadowai_watch.discovery.base import DiscoveryBackend
 from shadowai_watch.discovery.dns_resolver import DnsResolver
 from shadowai_watch.discovery.vendors import VendorStore
+from shadowai_watch.discovery.local_loopback_scanner import LocalLoopbackScanner
 from shadowai_watch.discovery.proc_scanner import ProcNetScanner
 from shadowai_watch.export.envelope import EnvelopeBuilder
 from shadowai_watch.export.file_worker import FileExportWorker
@@ -92,6 +93,7 @@ class MonitorOrchestrator:
             known_path=config.known_vendors_file,
             ignored_path=config.ignored_vendors_file,
             seed_known=config.provider_domains,
+            seed_local=config.local_runtimes,
         )
         self._vendors.load()
 
@@ -104,6 +106,7 @@ class MonitorOrchestrator:
         # before run() is called.
         if with_polling:
             self._scanners.append(ProcNetScanner(self._dns, self._vendors))
+            self._scanners.append(LocalLoopbackScanner(self._vendors))
         self._scanner_lock = threading.Lock()  # guards _seen_agents fan-in across threads
 
         self._sinks: list = []
@@ -201,6 +204,8 @@ class MonitorOrchestrator:
         """
         result: dict[str, list[str]] = {}
         for vendor in self._vendors.list_known():
+            if vendor.domain_pattern is None:
+                continue  # local runtime, no DNS surface
             if any(ch in vendor.domain_pattern for ch in "*?["):
                 continue
             result.setdefault(vendor.name, []).append(vendor.domain_pattern)
@@ -240,7 +245,10 @@ class MonitorOrchestrator:
 
         backend_names = [type(b).__name__ for b in self._scanners]
         print(f"shadowai_watch v{__import__('shadowai_watch').__version__} — backends: {', '.join(backend_names)}")
-        if len(self._scanners) == 1 and isinstance(self._scanners[0], ProcNetScanner):
+        if all(
+            isinstance(s, (ProcNetScanner, LocalLoopbackScanner))
+            for s in self._scanners
+        ):
             interval = self._config.scan_interval
             print(
                 f"NOTE: polling backend only (scan interval {interval}s).\n"
@@ -266,7 +274,9 @@ class MonitorOrchestrator:
         live: list[DiscoveryBackend] = []
         for backend in self._scanners:
             start_fn = getattr(backend, "start", None)
-            if start_fn is not None and not isinstance(backend, ProcNetScanner):
+            if start_fn is not None and not isinstance(
+                backend, (ProcNetScanner, LocalLoopbackScanner)
+            ):
                 try:
                     start_fn(self._on_agent_found_safe)
                 except Exception as e:
@@ -335,7 +345,10 @@ class MonitorOrchestrator:
         if proc_info.identity in self._agents:
             return
 
-        agent = TrackedAgent(root=proc_info, provider=provider, domain=domain)
+        runtime = "local" if domain.startswith("local:") else "remote"
+        agent = TrackedAgent(
+            root=proc_info, provider=provider, domain=domain, runtime=runtime
+        )
         state = AgentState(agent, self._config)
         self._agents[proc_info.identity] = state
         if self._ebpf_execve is not None:
@@ -353,6 +366,7 @@ class MonitorOrchestrator:
                 "agent_uid": proc_info.uid,
                 "llm_provider": provider,
                 "llm_domain": domain,
+                "llm_runtime": runtime,
             },
         )
         self._event_log.write(event)
@@ -519,7 +533,9 @@ class MonitorOrchestrator:
                 log.warning("stop() failed for eBPF execve probe: %s", e)
         for backend in self._scanners:
             stop_fn = getattr(backend, "stop", None)
-            if stop_fn is not None and not isinstance(backend, ProcNetScanner):
+            if stop_fn is not None and not isinstance(
+                backend, (ProcNetScanner, LocalLoopbackScanner)
+            ):
                 try:
                     stop_fn()
                 except Exception as e:

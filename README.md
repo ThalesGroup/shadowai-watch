@@ -34,7 +34,7 @@ The result is an append-only, structured JSONL audit log with strong process-ide
 
 - **Zero-instrumentation agent discovery.** Detects any process on the host that begins talking to a known LLM endpoint. No SDK integration, no wrappers, no agent cooperation required.
 - **Full-subtree monitoring.** Once an agent is discovered, its entire process tree is tracked: child commands, file writes, network connections, exits.
-- **Vendor catalog** with sensible defaults (OpenAI, Anthropic, Google, Mistral, Cohere, DeepSeek, xAI, AWS Bedrock, Azure OpenAI) and CLI tooling to add/remove vendors or ignore false positives.
+- **Vendor catalog** with sensible defaults for remote providers (OpenAI, Anthropic, Google, Mistral, Cohere, DeepSeek, xAI, AWS Bedrock, Azure OpenAI) *and* locally-hosted runtimes (Ollama on `:11434`, LM Studio on `:1234`, `llama.cpp` server on `:8080`, vLLM on `:8000`, text-generation-webui on `:5000`/`:7860`). CLI tooling to add/remove vendors or ignore false positives.
 - **Structured JSONL audit log** with a stable, documented [wire format](docs/DASHBOARD_PROTOCOL.md) — machine-parseable, one envelope per line, monotonic sequence numbers, deterministic per-agent session UUIDs.
 - **Optional export pipeline** to a remote dashboard/SIEM over HTTPS with API-key auth, TLS verification, exponential backoff, and on-disk spooling that survives restarts.
 - **Replay tool** to backfill an existing audit log into a dashboard endpoint.

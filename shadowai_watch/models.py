@@ -47,6 +47,7 @@ class TrackedAgent:
     root: ProcessInfo
     provider: str
     domain: str
+    runtime: str = "remote"  # "remote" or "local"
     discovered_at: float = field(default_factory=time.time)
     tree_pids: set[tuple[int, int]] = field(default_factory=set)
 
