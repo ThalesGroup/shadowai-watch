@@ -22,6 +22,7 @@ class ExportConfig:
     spool_max_size: int = 50 * 1024 * 1024
     retry_max_interval: float = 60.0
     connect_timeout: float = 10.0
+    heartbeat_interval: float = 30.0
 
     def __post_init__(self):
         if not self.endpoint_url:
@@ -31,6 +32,12 @@ class ExportConfig:
         if not self.ca_bundle:
             env_ca = os.environ.get("SHADOWAI_WATCH_EXPORT_CA_BUNDLE", "")
             self.ca_bundle = env_ca if env_ca else None
+        env_hb = os.environ.get("SHADOWAI_WATCH_HEARTBEAT_INTERVAL", "")
+        if env_hb:
+            try:
+                self.heartbeat_interval = float(env_hb)
+            except ValueError:
+                pass
         if self.endpoint_url or self.export_file:
             self.enabled = True
 
