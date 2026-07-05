@@ -82,7 +82,7 @@ Every event is wrapped in this envelope:
     "host_id": "8f1c4f0e9e7d4c0b9a83b5f2e1d4c8a7",
     "boot_id": "2a3b4c5d-6e7f-8a9b-0c1d-2e3f4a5b6c7d",
     "hostname": "worker-01.prod.example.com",
-    "shadowai_watch_version": "0.2.0"
+    "agent_scope_version": "0.2.0"
   },
   "session_id": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
   "agent_session_id": "550e8400-e29b-41d4-a716-446655440000",
@@ -105,7 +105,7 @@ Every event is wrapped in this envelope:
 | `host.host_id` | string | **Stable machine identifier.** Read from `/etc/machine-id` on Linux. Use this as the primary partition key when displaying per-machine sessions. |
 | `host.boot_id` | string | UUID that changes on every reboot. Use to detect machine reboots without losing host identity. |
 | `host.hostname` | string | `socket.gethostname()`. Display-only; not stable across renames. |
-| `host.shadowai_watch_version` | string | Version of the producer that emitted the event. |
+| `host.agent_scope_version` | string | Version of the producer that emitted the event. |
 | `session_id` | string (UUID) | **New per shadowai_watch process invocation.** Use to separate concurrent or successive runs on the same host. |
 | `agent_session_id` | string (UUID) | Deterministic UUID derived from `(agent_pid, agent_start_time)` within the session. Use to follow a single monitored AI agent across all of its events. |
 | `event.timestamp` | string | ISO 8601, UTC, millisecond precision (`2026-06-30T10:42:00.123+00:00`). |
@@ -242,7 +242,7 @@ period).
     "host_id": "8f1c4f0e9e7d4c0b9a83b5f2e1d4c8a7",
     "boot_id": "2a3b4c5d-6e7f-8a9b-0c1d-2e3f4a5b6c7d",
     "hostname": "worker-01",
-    "shadowai_watch_version": "0.2.0"
+    "agent_scope_version": "0.2.0"
   },
   "session_id": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
   "agent_session_id": "550e8400-e29b-41d4-a716-446655440000",
@@ -267,7 +267,7 @@ period).
 {
   "schema_version": "1.0",
   "seq": 1,
-  "host": { "host_id": "8f1c4f0e...", "boot_id": "...", "hostname": "worker-01", "shadowai_watch_version": "0.2.0" },
+  "host": { "host_id": "8f1c4f0e...", "boot_id": "...", "hostname": "worker-01", "agent_scope_version": "0.2.0" },
   "session_id": "f47ac10b-...",
   "agent_session_id": "550e8400-...",
   "event": {
@@ -292,7 +292,7 @@ period).
 {
   "schema_version": "1.0",
   "seq": 2,
-  "host": { "host_id": "8f1c4f0e...", "boot_id": "...", "hostname": "worker-01", "shadowai_watch_version": "0.2.0" },
+  "host": { "host_id": "8f1c4f0e...", "boot_id": "...", "hostname": "worker-01", "agent_scope_version": "0.2.0" },
   "session_id": "f47ac10b-...",
   "agent_session_id": "550e8400-...",
   "event": {
@@ -313,7 +313,7 @@ period).
 {
   "schema_version": "1.0",
   "seq": 3,
-  "host": { "host_id": "8f1c4f0e...", "boot_id": "...", "hostname": "worker-01", "shadowai_watch_version": "0.2.0" },
+  "host": { "host_id": "8f1c4f0e...", "boot_id": "...", "hostname": "worker-01", "agent_scope_version": "0.2.0" },
   "session_id": "f47ac10b-...",
   "agent_session_id": "550e8400-...",
   "event": {
@@ -339,7 +339,7 @@ period).
 {
   "schema_version": "1.0",
   "seq": 47,
-  "host": { "host_id": "8f1c4f0e...", "boot_id": "...", "hostname": "worker-01", "shadowai_watch_version": "0.2.0" },
+  "host": { "host_id": "8f1c4f0e...", "boot_id": "...", "hostname": "worker-01", "agent_scope_version": "0.2.0" },
   "session_id": "f47ac10b-...",
   "agent_session_id": "550e8400-...",
   "event": {
