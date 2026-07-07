@@ -27,9 +27,9 @@ jobs:
             requirements.txt
             requirements-dev.txt
 
-      - name: Install test dependencies
+      - name: Install test + build dependencies
         run: |
-          python -m pip install --upgrade pip
+          python -m pip install --upgrade pip setuptools wheel
           pip install -r requirements.txt -r requirements-dev.txt
 
       - name: Verify committed BPF objects are in sync with sources
@@ -40,7 +40,11 @@ jobs:
         run: PYTHONPATH=. python -m pytest --color=yes tests/
 
       - name: Build wheel (from committed objects — no BPF toolchain)
-        run: python -m pip wheel --no-deps --no-build-isolation -w dist .
+        # No --no-build-isolation: let pip provision setuptools/wheel in an
+        # isolated build env. Python 3.12 environments don't ship setuptools,
+        # so --no-build-isolation would fail with "Cannot import
+        # setuptools.build_meta". --no-deps still skips runtime-dep resolution.
+        run: python -m pip wheel --no-deps -w dist .
 
       - name: Confirm the wheel ships the BPF objects
         run: python tools/check_wheel.py

@@ -30,7 +30,7 @@ test:
 
 wheel: verify
 	rm -rf dist build *.egg-info
-	$(PYTHON) -m pip wheel --no-deps --no-build-isolation -w dist .
+	$(PYTHON) -m pip wheel --no-deps -w dist .
 	$(PYTHON) tools/check_wheel.py
 
 hooks:

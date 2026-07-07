@@ -20,7 +20,7 @@ PYTHONPATH=. "$PYTHON" -m pytest -q tests/
 
 echo "[pre-push] building wheel and checking it packages the BPF objects..."
 rm -rf dist build ./*.egg-info
-"$PYTHON" -m pip wheel --no-deps --no-build-isolation -w dist . >/dev/null
+"$PYTHON" -m pip wheel --no-deps -w dist . >/dev/null
 "$PYTHON" tools/check_wheel.py
 
 echo "[pre-push] OK — build pipeline passed."
