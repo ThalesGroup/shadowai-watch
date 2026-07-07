@@ -11,5 +11,7 @@ docs/
 # Build-time-only BPF input, regenerated from kernel BTF by bpf/build.sh.
 # NOT shipped and NOT needed at runtime. The compiled shadowai_watch/bpf_obj/
 # *.bpf.o ARE committed so `pip install` needs no BPF toolchain.
+# NOTE: bpf/ci/vmlinux.h is intentionally NOT ignored — it's a committed
+# fixture so the compile-bpf CI job needs no bpftool (see .github/workflows).
 bpf/vmlinux.h
 bpf/*.bpf.o.tmp

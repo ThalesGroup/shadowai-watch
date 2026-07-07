@@ -88,9 +88,17 @@ class TestExportIntegration:
                     elog.write(event)
 
                 import time
+                # Wait until all 3 events have been received, not just the
+                # first batch — the worker may flush a partial batch first, and
+                # asserting on a single batch races the remaining events.
+                def _received_event_count():
+                    return sum(
+                        len(b["events"]) for b in _CollectingHandler.received
+                    )
+
                 deadline = time.monotonic() + 5
-                while not _CollectingHandler.received and time.monotonic() < deadline:
-                    time.sleep(0.1)
+                while _received_event_count() < 3 and time.monotonic() < deadline:
+                    time.sleep(0.05)
 
                 worker.stop()
                 elog.close()

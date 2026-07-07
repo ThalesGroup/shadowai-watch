@@ -26,12 +26,24 @@ case "$(uname -m)" in
     *) echo "unsupported arch $(uname -m)" >&2; exit 1 ;;
 esac
 
-# vmlinux.h: the running kernel's type definitions, extracted from its BTF.
-# This is a build-time input only; it is NOT shipped and NOT needed at runtime.
+# vmlinux.h: kernel type definitions, extracted from BTF. Build-time input
+# only; NOT shipped and NOT needed at runtime. Preference order:
+#   1. bpf/vmlinux.h            — freshly generated from the local kernel's BTF
+#   2. generate it via bpftool  — the normal path on a dev machine
+#   3. bpf/ci/vmlinux.h         — committed fixture, for hosts without bpftool
+#                                 or kernel BTF (e.g. GitHub's azure runners)
 VMLINUX_H="$HERE/vmlinux.h"
 if [ ! -f "$VMLINUX_H" ]; then
-    echo "generating vmlinux.h from /sys/kernel/btf/vmlinux"
-    bpftool btf dump file /sys/kernel/btf/vmlinux format c > "$VMLINUX_H"
+    if command -v bpftool >/dev/null 2>&1 && [ -r /sys/kernel/btf/vmlinux ]; then
+        echo "generating vmlinux.h from /sys/kernel/btf/vmlinux"
+        bpftool btf dump file /sys/kernel/btf/vmlinux format c > "$VMLINUX_H"
+    elif [ -f "$HERE/ci/vmlinux.h" ]; then
+        echo "using committed CI fixture bpf/ci/vmlinux.h (no bpftool/BTF available)"
+        VMLINUX_H="$HERE/ci/vmlinux.h"
+    else
+        echo "ERROR: need bpftool + /sys/kernel/btf/vmlinux, or bpf/ci/vmlinux.h" >&2
+        exit 1
+    fi
 fi
 
 CLANG="${CLANG:-clang}"
@@ -42,7 +54,7 @@ for src in "$HERE"/*.bpf.c; do
     # -g is REQUIRED: it emits the .BTF section carrying the CO-RE relocations.
     "$CLANG" -target bpf -g -O2 -Wall -Werror \
         -D__TARGET_ARCH_"$ARCH" \
-        -I"$HERE" \
+        -I"$(dirname "$VMLINUX_H")" -I"$HERE" \
         -c "$src" -o "$obj.tmp"
     # `bpftool gen object` finalizes/links the object, dropping DWARF debug
     # info while KEEPING the .BTF section CO-RE needs. Shrinks the shipped
