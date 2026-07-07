@@ -1,0 +1,96 @@
+name: Build
+
+# Full build pipeline: prove the committed CO-RE BPF objects are in sync with
+# their sources, that the sources still compile with the real BPF toolchain,
+# and that the wheel packages the objects. Mirrors the local pre-push hook
+# (tools/hooks/pre-push).
+on: [push, pull_request, workflow_dispatch]
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  # 1. Toolchain-free checks: the objects are committed, so most of the pipeline
+  #    needs no compiler — exactly the situation an installing user is in.
+  verify-and-package:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Verify committed BPF objects are in sync with sources
+        run: python tools/verify_bpf_objects.py
+
+      - name: Run unit tests
+        timeout-minutes: 3
+        run: PYTHONPATH=. python -m pytest --color=yes tests/
+
+      - name: Build wheel (from committed objects — no BPF toolchain)
+        run: python -m pip wheel --no-deps --no-build-isolation -w dist .
+
+      - name: Confirm the wheel ships the BPF objects
+        run: python tools/check_wheel.py
+
+      - name: Upload wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheel
+          path: dist/*.whl
+
+  # 2. Rebuild the objects from source with the real toolchain and re-run the
+  #    verifier. This proves bpf/*.bpf.c still compiles on a current clang and
+  #    that a rebuild reproduces sources matching the committed manifest — i.e.
+  #    the committed objects were built from the committed sources.
+  compile-bpf:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install BPF toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm libbpf-dev
+          # Prefer the standalone `bpftool` package (present on Ubuntu 24.04+);
+          # fall back to the version-pinned linux-tools path on older runners.
+          if ! sudo apt-get install -y bpftool; then
+            sudo apt-get install -y linux-tools-common "linux-tools-$(uname -r)" || \
+              sudo apt-get install -y linux-tools-generic
+            for d in /usr/lib/linux-tools/*/; do
+              echo "$d" >> "$GITHUB_PATH"
+            done
+          fi
+
+      - name: Show toolchain versions
+        run: |
+          clang --version | head -1
+          command -v bpftool && bpftool version
+
+      - name: Compile CO-RE objects from source
+        run: ./bpf/build.sh
+
+      - name: Verify rebuilt sources match the committed manifest
+        # build.sh regenerates build_manifest.txt from the sources; if the
+        # committed manifest disagrees, a source was changed without rebuilding.
+        run: |
+          if ! git diff --quiet -- shadowai_watch/bpf_obj/build_manifest.txt; then
+            echo "::error::build_manifest.txt is stale — run ./bpf/build.sh and commit shadowai_watch/bpf_obj/"
+            git --no-pager diff -- shadowai_watch/bpf_obj/build_manifest.txt
+            exit 1
+          fi
+          python tools/verify_bpf_objects.py
