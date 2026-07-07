@@ -11,6 +11,7 @@ class EventType(str, Enum):
     AGENT_DISCOVERED = "agent_discovered"
     COMMAND_EXECUTED = "command_executed"
     FILE_MODIFIED = "file_modified"
+    FILE_ACCESSED = "file_accessed"
     NETWORK_CONNECTION = "network_connection"
     AGENT_EXITED = "agent_exited"
 

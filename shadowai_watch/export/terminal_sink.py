@@ -91,6 +91,8 @@ def format_event_detail(event: dict[str, Any]) -> str:
         return " ".join(cmdline[:4])
     if etype == "file_modified":
         return f"{event.get('operation', '?')} {event.get('path', '?')}"
+    if etype == "file_accessed":
+        return f"{event.get('operation', 'read')} {event.get('path', '?')}"
     if etype == "network_connection":
         host = event.get("remote_hostname") or event.get("remote_ip") or "?"
         port = event.get("remote_port", "?")

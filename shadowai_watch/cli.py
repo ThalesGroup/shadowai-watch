@@ -116,11 +116,19 @@ def watch(ctx, mode, interval, dns_interval, watch_depth,
 
     enabled: list[str] = ["polling"] if want_polling else []
 
+    is_auto = config.mode == "auto"
+
     if want_sni:
         sniffer = SniSniffer(orchestrator.vendors)
         if sniffer.is_available():
             orchestrator.add_scanner(sniffer)
             enabled.append("sni")
+        elif is_auto:
+            click.echo(
+                "NOTE: SNI backend unavailable (CAP_NET_RAW not granted). "
+                "Continuing without it.",
+                err=True,
+            )
         else:
             click.echo(
                 "ERROR: --mode {} requested SNI backend, but CAP_NET_RAW is not available.\n"
@@ -135,15 +143,31 @@ def watch(ctx, mode, interval, dns_interval, watch_depth,
 
     if want_ebpf:
         probe = EbpfConnectProbe(orchestrator._dns, orchestrator.vendors)
-        if probe.is_available():
+        ebpf_available = probe.is_available()
+        if ebpf_available:
             orchestrator.add_scanner(probe)
-            enabled.append("ebpf")
+            orchestrator.register_ebpf_connect(probe)
+            enabled.append("ebpf-connect")
+            if orchestrator.enable_ebpf_execve():
+                enabled.append("ebpf-execve")
+            if orchestrator.enable_ebpf_file():
+                enabled.append("ebpf-file")
+        elif is_auto:
+            click.echo(
+                "NOTE: eBPF backends unavailable (need root/CAP_BPF, libbpf.so.1, "
+                "and kernel BTF). Continuing with polling only.\n"
+                "      To enable kernel-level capture:\n"
+                "        sudo apt-get install libbpf1   # if libbpf is missing\n"
+                "        sudo -E python3 -m shadowai_watch watch --mode auto",
+                err=True,
+            )
         else:
             click.echo(
-                "ERROR: --mode {} requested eBPF backend, but BCC is unavailable\n"
-                "  (either not importable, or kernel rejected the BPF load).\n"
-                "  Run as root with BCC installed:\n"
-                "    sudo apt-get install bpfcc-tools python3-bpfcc linux-headers-$(uname -r)\n"
+                "ERROR: --mode {} requested eBPF backend, but it could not be loaded.\n"
+                "  Requires: root/CAP_BPF, libbpf.so.1, and kernel BTF\n"
+                "  (CONFIG_DEBUG_INFO_BTF=y — standard on modern kernels).\n"
+                "  Fix:\n"
+                "    sudo apt-get install libbpf1   # or: dnf install libbpf\n"
                 "    sudo -E python3 -m shadowai_watch watch --mode {}".format(
                     config.mode, config.mode
                 ),
@@ -151,9 +175,6 @@ def watch(ctx, mode, interval, dns_interval, watch_depth,
             )
             if not enabled:
                 sys.exit(2)
-
-        if orchestrator.enable_ebpf_execve():
-            enabled.append("ebpf-execve")
 
     if not enabled:
         click.echo(
@@ -565,6 +586,8 @@ def _print_entry(entry: dict, fmt: str):
         detail = " ".join(ev.get("process_cmdline", [])[:4])
     elif etype == "file_modified":
         detail = f"{ev.get('operation', '?')} {ev.get('path', '?')}"
+    elif etype == "file_accessed":
+        detail = f"{ev.get('operation', 'read')} {ev.get('path', '?')}"
     elif etype == "network_connection":
         detail = f"{ev.get('remote_hostname', ev.get('remote_ip', '?'))}:{ev.get('remote_port', '?')}"
     elif etype == "agent_discovered":

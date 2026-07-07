@@ -14,7 +14,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-ebpf = ["bcc"]
+# eBPF is CO-RE now: the BPF programs are precompiled into shadowai_watch/
+# bpf_obj/*.bpf.o and loaded via the system libbpf.so.1 at runtime. There is
+# no Python package to install for eBPF (no BCC). The only requirement is the
+# libbpf shared library, which ships by default on modern distros and is
+# otherwise `apt install libbpf1` / `dnf install libbpf`.
 dev = ["pytest>=7.0"]
 
 [project.scripts]
@@ -22,3 +26,8 @@ shadowai-watch = "shadowai_watch.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["shadowai_watch*"]
+
+[tool.setuptools.package-data]
+# Ship the prebuilt CO-RE BPF objects inside the wheel so `pip install` gives
+# kernel-level monitoring with no compiler/headers/BCC on the user's host.
+"shadowai_watch.bpf_obj" = ["*.bpf.o"]

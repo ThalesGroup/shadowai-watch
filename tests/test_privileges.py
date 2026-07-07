@@ -36,9 +36,11 @@ class TestDetect:
             "builtins.open",
             lambda *a, **kw: (_ for _ in ()).throw(FileNotFoundError()),
         )
-        # Force bcc import failure to keep can_ebpf deterministic.
-        import sys
-        monkeypatch.setitem(sys.modules, "bcc", None)
+        # Force the CO-RE load probe to fail so can_ebpf is deterministic.
+        monkeypatch.setattr(
+            "shadowai_watch.util.libbpf_loader.try_load",
+            lambda *a, **kw: "forced-unavailable",
+        )
 
         p = Privileges.detect()
         assert p.is_root is True

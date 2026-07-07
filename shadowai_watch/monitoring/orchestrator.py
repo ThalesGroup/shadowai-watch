@@ -21,6 +21,7 @@ from shadowai_watch.export.worker import ExportWorker
 from shadowai_watch.models import AuditEvent, EventType, ProcessInfo, TrackedAgent
 from shadowai_watch.monitoring.command_monitor import CommandMonitor
 from shadowai_watch.monitoring.ebpf_execve import EbpfExecveProbe
+from shadowai_watch.monitoring.ebpf_file import EbpfFileProbe
 from shadowai_watch.monitoring.inotify_watcher import InotifyWatcher
 from shadowai_watch.monitoring.network_monitor import NetworkMonitor
 from shadowai_watch.monitoring.process_tree import ProcessTree
@@ -180,6 +181,8 @@ class MonitorOrchestrator:
         self._stop = threading.Event()
         self._privileges = Privileges.detect()
         self._ebpf_execve: EbpfExecveProbe | None = None
+        self._ebpf_file: EbpfFileProbe | None = None
+        self._ebpf_connect: "EbpfConnectProbe | None" = None
 
     def enable_ebpf_execve(self) -> bool:
         """Wire in the eBPF execve probe. Returns True if it started."""
@@ -194,6 +197,27 @@ class MonitorOrchestrator:
         self._ebpf_execve = probe
         log.info("eBPF execve probe enabled (short-lived subprocess capture)")
         return True
+
+    def enable_ebpf_file(self) -> bool:
+        """Wire in the eBPF file probe. Returns True if it started."""
+        probe = EbpfFileProbe()
+        if not probe.is_available():
+            return False
+        try:
+            probe.start(on_event=self._on_ebpf_file_event)
+        except Exception as e:
+            log.warning("eBPF file probe failed to start: %s", e)
+            return False
+        self._ebpf_file = probe
+        log.info("eBPF file probe enabled (openat/unlinkat/renameat)")
+        return True
+
+    def register_ebpf_connect(self, probe: "EbpfConnectProbe") -> None:
+        """Attach a running EbpfConnectProbe so we can push tracked PIDs to it
+        and receive tree-internal connection callbacks (every connect from a
+        tracked PID, regardless of destination)."""
+        self._ebpf_connect = probe
+        probe.set_tracked_connect_callback(self._on_ebpf_tracked_connect)
 
     def _provider_dict_from_vendors(self) -> dict[str, list[str]]:
         """Map of vendor→domains for DnsResolver.
@@ -256,7 +280,7 @@ class MonitorOrchestrator:
                 "fast 4xx replies) can fall entirely between polls and be missed.\n"
                 "      For guaranteed capture of every connection, enable a kernel-side backend:\n"
                 "        sudo setcap cap_net_raw=eip $(readlink -f $(which python3))  # SNI backend\n"
-                "        sudo python3 -m shadowai_watch watch --mode ebpf                # eBPF backend\n"
+                "        sudo -E python3 -m shadowai_watch watch --mode ebpf             # eBPF backend (CO-RE; needs libbpf1)\n"
                 "      COMMAND events only fire when an agent SPAWNS A CHILD PROCESS. "
                 "Agents that make HTTP calls inline (e.g. via requests/openai SDKs) emit none."
             )
@@ -353,6 +377,10 @@ class MonitorOrchestrator:
         self._agents[proc_info.identity] = state
         if self._ebpf_execve is not None:
             self._ebpf_execve.add_pid(proc_info.pid)
+        if self._ebpf_file is not None:
+            self._ebpf_file.add_pid(proc_info.pid)
+        if self._ebpf_connect is not None:
+            self._ebpf_connect.add_tracked_pid(proc_info.pid)
 
         event = AuditEvent(
             timestamp=AuditEvent.now(),
@@ -428,6 +456,12 @@ class MonitorOrchestrator:
             state = self._find_agent_state(root_pid)
             if state is None:
                 return
+            # New child of a tracked agent — propagate PID to the file/connect
+            # probes so their per-PID BPF hash stays in sync with the tree.
+            if self._ebpf_file is not None:
+                self._ebpf_file.add_pid(proc_info.pid)
+            if self._ebpf_connect is not None:
+                self._ebpf_connect.add_tracked_pid(proc_info.pid)
             event = AuditEvent(
                 timestamp=AuditEvent.now(),
                 event_type=EventType.COMMAND_EXECUTED,
@@ -439,6 +473,67 @@ class MonitorOrchestrator:
                     "process_cmdline": proc_info.cmdline,
                     "process_exe": proc_info.exe_path,
                     "process_cwd": proc_info.cwd,
+                    "agent_uid": state.agent.root.uid,
+                    "process_tree_depth": depth,
+                },
+            )
+            self._event_log.write(event)
+
+    def _on_ebpf_file_event(self, pid: int, path: str, operation: str, uid: int):
+        """Fires per openat/unlinkat/renameat/mkdirat inside a tracked tree."""
+        with self._scanner_lock:
+            root_pid, depth = self._find_owning_agent(pid)
+            if root_pid is None:
+                return
+            state = self._find_agent_state(root_pid)
+            if state is None:
+                return
+            etype = (
+                EventType.FILE_ACCESSED
+                if operation == "open_read"
+                else EventType.FILE_MODIFIED
+            )
+            event = AuditEvent(
+                timestamp=AuditEvent.now(),
+                event_type=etype,
+                agent_pid=state.agent.root.pid,
+                agent_start_time=state.agent.root.start_time,
+                data={
+                    "path": path,
+                    "operation": operation,
+                    "process_pid": pid,
+                    "agent_uid": state.agent.root.uid,
+                    "process_tree_depth": depth,
+                },
+            )
+            self._event_log.write(event)
+
+    def _on_ebpf_tracked_connect(self, pid: int, remote_ip: str, remote_port: int):
+        """Fires per outbound TCP connect from a tracked PID (any destination).
+
+        Complements the polling NetworkMonitor: this catches sub-poll flows
+        (curl to localhost, fast 4xx replies) that would otherwise fall
+        between /proc/net/tcp scans.
+        """
+        with self._scanner_lock:
+            root_pid, depth = self._find_owning_agent(pid)
+            if root_pid is None:
+                return
+            state = self._find_agent_state(root_pid)
+            if state is None:
+                return
+            event = AuditEvent(
+                timestamp=AuditEvent.now(),
+                event_type=EventType.NETWORK_CONNECTION,
+                agent_pid=state.agent.root.pid,
+                agent_start_time=state.agent.root.start_time,
+                data={
+                    "process_pid": pid,
+                    "remote_ip": remote_ip,
+                    "remote_port": remote_port,
+                    "remote_hostname": remote_ip,
+                    "state": "SYN_SENT",
+                    "source": "ebpf",
                     "agent_uid": state.agent.root.uid,
                     "process_tree_depth": depth,
                 },
@@ -506,6 +601,10 @@ class MonitorOrchestrator:
             state = self._agents.pop(identity)
             if self._ebpf_execve is not None:
                 self._ebpf_execve.remove_pid(state.agent.root.pid)
+            if self._ebpf_file is not None:
+                self._ebpf_file.remove_pid(state.agent.root.pid)
+            if self._ebpf_connect is not None:
+                self._ebpf_connect.remove_tracked_pid(state.agent.root.pid)
             duration = time.time() - state.agent.discovered_at
             event = AuditEvent(
                 timestamp=AuditEvent.now(),
@@ -531,6 +630,11 @@ class MonitorOrchestrator:
                 self._ebpf_execve.stop()
             except Exception as e:
                 log.warning("stop() failed for eBPF execve probe: %s", e)
+        if self._ebpf_file is not None:
+            try:
+                self._ebpf_file.stop()
+            except Exception as e:
+                log.warning("stop() failed for eBPF file probe: %s", e)
         for backend in self._scanners:
             stop_fn = getattr(backend, "stop", None)
             if stop_fn is not None and not isinstance(

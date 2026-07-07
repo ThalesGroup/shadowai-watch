@@ -24,6 +24,29 @@ shadowai-watch watch
 
 You'll see discovery events as AI agents come online, and the audit log will grow with follow-up events for as long as each agent runs.
 
+### Monitoring modes
+
+Choose how much the watcher sees with `--mode` (default `auto` picks the best available for your privileges):
+
+| Mode | Requires | Captures |
+|---|---|---|
+| `polling` | nothing | Active processes, files under the agent's working tree, established connections. |
+| `sni` | `CAP_NET_RAW` | Adds outbound connection details from TLS traffic. |
+| `ebpf` | root, and `libbpf` | Everything, in full: every subprocess, every file read/write anywhere, every connection — including short-lived ones polling would miss. |
+
+For the deepest visibility, run with eBPF:
+
+```bash
+sudo -E shadowai-watch watch --mode ebpf
+```
+
+`libbpf` is preinstalled on most modern distros. If eBPF isn't available, the watcher automatically falls back to polling. To install `libbpf`:
+
+```bash
+sudo apt-get install libbpf1     # Debian/Ubuntu
+sudo dnf install libbpf          # Fedora/RHEL
+```
+
 ### Why
 
 Coding agents run arbitrary commands, write files, and reach out to third-party APIs on behalf of users. Most tooling around them is instrumentation added by the agent itself — helpful, but trivially bypassable and dependent on the agent choosing to report honestly. `shadowai-watch` sits outside the agent and observes it from the host, giving you an independent view of its behavior that the agent cannot suppress or tamper with.
@@ -140,7 +163,7 @@ Example (from `~/.shadowai_watch/audit.jsonl`):
 Point `shadowai-watch` at a dashboard server by `host:port` — the CLI builds `http://HOST:PORT/api/ingest/events/batch` for you:
 
 ```bash
-sudo -E shadowai-watch watch --dashboard-host 172.31.13.7:8000
+sudo -E shadowai-watch watch --dashboard-host <HOST>:<PORT>
 ```
 
 That's it — events start streaming to the dashboard in batches, and the same envelopes still append to `~/.shadowai_watch/audit.jsonl`.
@@ -196,6 +219,28 @@ CLI flags always override environment variables.
 ## Documentation
 
 - [Dashboard wire protocol](docs/DASHBOARD_PROTOCOL.md) — full envelope schema, transport, delivery semantics.
+- [eBPF backend design](docs/EBPF_LIMITATION.md) — internals of the kernel-level probes.
+
+## Building from source
+
+For contributors. The build pipeline is driven by `make`:
+
+```bash
+make test     # run the unit test suite
+make wheel    # build the wheel
+make build    # the full pipeline (run before pushing)
+make hooks    # install a git hook that runs the pipeline on every push
+```
+
+If you change the eBPF programs in `bpf/*.bpf.c`, rebuild and commit the results:
+
+```bash
+sudo apt-get install clang llvm libbpf-dev bpftool   # one-time toolchain setup
+make bpf
+git add shadowai_watch/bpf_obj/
+```
+
+`make build` and CI will fail if `bpf/*.bpf.c` was changed without rebuilding.
 
 ## Contributing
 

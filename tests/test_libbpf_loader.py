@@ -1,0 +1,149 @@
+"""Tests for the CO-RE libbpf loader and probe struct decoding.
+
+Loading/attaching a BPF program needs root and is covered by the integration
+harness. Here we test the import-safe surface: object discovery, path
+resolution, the libbpf capability check's failure modes, and that the shipped
+objects are present and non-empty.
+"""
+
+from __future__ import annotations
+
+import struct
+
+import pytest
+
+from shadowai_watch.util import libbpf_loader as L
+
+
+class TestShippedObjects:
+    @pytest.mark.parametrize("name", ["execve", "file", "connect"])
+    def test_object_is_shipped_and_nonempty(self, name):
+        path = L.object_path(name)
+        assert path.exists(), f"{path} missing — run bpf/build.sh"
+        # A stripped CO-RE object is a few KB; guard against a truncated/empty
+        # artifact sneaking into the wheel.
+        assert path.stat().st_size > 1024
+
+    def test_object_path_points_into_package(self):
+        p = L.object_path("execve")
+        assert p.parent.name == "bpf_obj"
+        assert p.name == "execve.bpf.o"
+
+
+class TestIsSupported:
+    def test_reports_missing_libbpf(self, monkeypatch):
+        def boom():
+            raise L.LibbpfUnavailable("no libbpf")
+
+        monkeypatch.setattr(L, "_load_libbpf", boom)
+        ok, reason = L.is_supported()
+        assert ok is False
+        assert "no libbpf" in reason
+
+    def test_reports_missing_btf(self, monkeypatch):
+        monkeypatch.setattr(L, "_load_libbpf", lambda: object())
+        monkeypatch.setattr(L.os.path, "exists", lambda p: False)
+        ok, reason = L.is_supported()
+        assert ok is False
+        assert "BTF" in reason
+
+    def test_ok_when_libbpf_and_btf_present(self, monkeypatch):
+        monkeypatch.setattr(L, "_load_libbpf", lambda: object())
+        monkeypatch.setattr(L.os.path, "exists", lambda p: True)
+        ok, reason = L.is_supported()
+        assert ok is True
+        assert reason == "ok"
+
+
+class TestTryLoadShortCircuit:
+    def test_returns_reason_when_unsupported(self, monkeypatch):
+        monkeypatch.setattr(L, "is_supported", lambda: (False, "nope"))
+        # Should not attempt to construct/load a BpfObject.
+        assert L.try_load("execve", ["handle_exec"]) == "nope"
+
+
+class TestEventStructSizes:
+    """The Python decoders must match the C struct layouts byte-for-byte."""
+
+    def test_execve_event_size(self):
+        from shadowai_watch.monitoring import ebpf_execve as m
+        # struct exec_event_t { u32 type,pid,ppid,uid,child_pid }
+        assert m._EVENT_SIZE == 5 * 4
+        assert m._EVENT_SIZE == struct.calcsize(m._EVENT_FMT)
+
+    def test_file_event_layout(self):
+        from shadowai_watch.monitoring import ebpf_file as m
+        # header: u32 pid,uid,op; s32 flags  then char filename[256]
+        assert m._HEADER_SIZE == 4 * 4
+        assert m._EVENT_SIZE == m._HEADER_SIZE + 256
+
+    def test_connect_event_size(self):
+        from shadowai_watch.discovery import ebpf_connect as m
+        # u32 pid,uid,daddr_v4; u16 dport; u8 family,pad; u8 daddr_v6[16]
+        assert m._EVENT_SIZE == struct.calcsize(m._EVENT_FMT)
+        assert m._EVENT_SIZE == 32
+
+
+class TestFileSampleDecoding:
+    """Exercise the file probe's ring-buffer sample decoder without a kernel."""
+
+    def _sample(self, pid, uid, op, flags, name: bytes):
+        from shadowai_watch.monitoring import ebpf_file as m
+        header = struct.pack(m._HEADER_FMT, pid, uid, op, flags)
+        padded = name.ljust(256, b"\x00")
+        return header + padded
+
+    def test_openat_write_classified_and_forwarded(self):
+        from shadowai_watch.monitoring.ebpf_file import EbpfFileProbe, O_WRONLY
+        got = []
+        p = EbpfFileProbe()
+        p._callback = lambda pid, path, op, uid: got.append((pid, path, op, uid))
+        p._handle_sample(self._sample(111, 222, 1, O_WRONLY, b"/tmp/data.txt"))
+        assert got == [(111, "/tmp/data.txt", "open_write", 222)]
+
+    def test_openat_read_noise_filtered(self):
+        from shadowai_watch.monitoring.ebpf_file import EbpfFileProbe
+        got = []
+        p = EbpfFileProbe()
+        p._callback = lambda *a: got.append(a)
+        # read of a stdlib path -> dropped as noise
+        p._handle_sample(self._sample(1, 1, 1, 0, b"/usr/lib/python3.12/os.py"))
+        assert got == []
+
+    def test_unlink_forwarded(self):
+        from shadowai_watch.monitoring.ebpf_file import EbpfFileProbe, OP_UNLINK
+        got = []
+        p = EbpfFileProbe()
+        p._callback = lambda pid, path, op, uid: got.append(op)
+        p._handle_sample(self._sample(5, 5, 2, 0, b"/tmp/gone"))
+        assert got == [OP_UNLINK]
+
+    def test_truncated_sample_ignored(self):
+        from shadowai_watch.monitoring.ebpf_file import EbpfFileProbe
+        got = []
+        p = EbpfFileProbe()
+        p._callback = lambda *a: got.append(a)
+        p._handle_sample(b"\x00\x00")  # shorter than header
+        assert got == []
+
+
+class TestConnectSampleDecoding:
+    def _sample(self, pid, uid, daddr_v4, dport, family, v6=b"\x00" * 16):
+        from shadowai_watch.discovery import ebpf_connect as m
+        return struct.pack(m._EVENT_FMT, pid, uid, daddr_v4, dport, family, 0, v6)
+
+    def test_ipv4_byte_order(self):
+        """127.0.0.1 must decode as 127.0.0.1, not the reversed 1.0.0.127."""
+        import socket
+        from shadowai_watch.discovery.ebpf_connect import EbpfConnectProbe
+        from shadowai_watch.discovery.dns_resolver import DnsResolver
+
+        got = []
+        c = EbpfConnectProbe(DnsResolver({}, 60.0), None)
+        c._tracked_pids.add(999)
+        c._on_tracked_connect = lambda pid, ip, port: got.append((ip, port))
+        # daddr_v4 holds the network-order bytes as read from the kernel:
+        # for 127.0.0.1 that is bytes 7f 00 00 01, i.e. native u32 value below.
+        daddr = struct.unpack("=I", socket.inet_aton("127.0.0.1"))[0]
+        c._handle_sample(self._sample(999, 0, daddr, 8080, 2))
+        assert got == [("127.0.0.1", 8080)]
