@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# shadowai-watch pre-push hook — build everything before it leaves your machine.
+#
+# Installed by `make hooks` (tools/install_hooks.py). Runs the same pipeline as
+# CI so a push can't introduce stale BPF objects, failing tests, or a wheel that
+# doesn't package the objects.
+#
+# Bypass in an emergency with:  git push --no-verify
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+PYTHON="${PYTHON:-python3}"
+echo "[pre-push] verifying BPF objects are in sync with sources..."
+"$PYTHON" tools/verify_bpf_objects.py
+
+echo "[pre-push] running unit tests..."
+PYTHONPATH=. "$PYTHON" -m pytest -q tests/
+
+echo "[pre-push] building wheel and checking it packages the BPF objects..."
+rm -rf dist build ./*.egg-info
+"$PYTHON" -m pip wheel --no-deps -w dist . >/dev/null
+"$PYTHON" tools/check_wheel.py
+
+echo "[pre-push] OK — build pipeline passed."

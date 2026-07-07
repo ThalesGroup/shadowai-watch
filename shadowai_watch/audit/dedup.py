@@ -27,11 +27,12 @@ class EventDeduplicator:
                 event.data.get("process_pid"),
                 tuple(event.data.get("process_cmdline", [])),
             )
-        elif event.event_type == EventType.FILE_MODIFIED:
+        elif event.event_type in (EventType.FILE_MODIFIED, EventType.FILE_ACCESSED):
             key = (
                 event.event_type.value,
                 event.data.get("path"),
                 event.data.get("operation"),
+                event.data.get("process_pid"),
                 event.timestamp[:19],  # round to second
             )
         elif event.event_type == EventType.NETWORK_CONNECTION:

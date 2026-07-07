@@ -69,6 +69,19 @@ LLM_PROVIDER_DOMAINS: dict[str, list[str]] = {
 }
 
 
+# Seed values for local-LLM runtimes: processes talking to one of these
+# (name, loopback_port) pairs on 127.0.0.1 or ::1 are flagged the same as
+# remote-vendor connections. Written once to ~/.shadowai_watch/known_vendors.jsonl
+# on first run; edits here only affect fresh installs.
+LOCAL_LLM_RUNTIMES: list[tuple[str, tuple[int, ...]]] = [
+    ("ollama", (11434,)),
+    ("lmstudio", (1234,)),
+    ("llama_cpp_server", (8080,)),
+    ("text_generation_webui", (5000, 7860)),
+    ("vllm", (8000,)),
+]
+
+
 @dataclass
 class ShadowAIWatchConfig:
     mode: str = "auto"  # auto, polling, sni, ebpf, all
@@ -80,6 +93,9 @@ class ShadowAIWatchConfig:
     dedup_max_entries: int = 10_000
     grace_period: float = 10.0
     provider_domains: dict[str, list[str]] = field(default_factory=lambda: dict(LLM_PROVIDER_DOMAINS))
+    local_runtimes: list[tuple[str, tuple[int, ...]]] = field(
+        default_factory=lambda: list(LOCAL_LLM_RUNTIMES)
+    )
     known_vendors_file: Path = field(
         default_factory=lambda: Path.home() / ".shadowai_watch" / "known_vendors.jsonl"
     )

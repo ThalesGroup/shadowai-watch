@@ -90,6 +90,7 @@ class TestTerminalSink:
             ),
             ("command_executed", {"process_cmdline": ["ls", "-la"]}, "ls"),
             ("file_modified", {"path": "/tmp/x.txt", "operation": "CREATE"}, "/tmp/x.txt"),
+            ("file_accessed", {"path": "/etc/passwd", "operation": "open_read"}, "/etc/passwd"),
             (
                 "network_connection",
                 {"remote_hostname": "api.openai.com", "remote_port": 443},

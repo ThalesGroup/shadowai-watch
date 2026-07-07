@@ -1,0 +1,104 @@
+// CO-RE eBPF: filesystem monitoring via syscalls:sys_enter_openat & friends.
+//
+// Emits an event per openat/openat2/unlinkat/renameat/renameat2/mkdirat whose
+// calling PID is in tracked_pids. openat flags travel to userspace, which
+// classifies read vs write and drops stdlib/import noise. Path is read from
+// the user-supplied pointer; the syscall argument order comes from the generic
+// sys_enter tracepoint (args[6]), so no per-syscall struct is needed.
+//
+// Struct mirrored by FileEvent in shadowai_watch/monitoring/ebpf_file.py.
+#include "vmlinux.h"
+#include <bpf/bpf_helpers.h>
+#include <bpf/bpf_core_read.h>
+#include <bpf/bpf_tracing.h>
+
+char LICENSE[] SEC("license") = "GPL";
+
+#define OP_OPEN   1
+#define OP_UNLINK 2
+#define OP_RENAME 3
+#define OP_MKDIR  4
+
+struct file_event_t {
+    __u32 pid;
+    __u32 uid;
+    __u32 op;      // one of the OP_* constants
+    __s32 flags;   // openat flags; 0 for other ops
+    char filename[256];
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 8192);
+    __type(key, __u32);
+    __type(value, __u8);
+} tracked_pids SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_RINGBUF);
+    __uint(max_entries, 1 << 22);
+} events SEC(".maps");
+
+static __always_inline int emit(__u32 op, __s32 flags, const char *filename)
+{
+    __u32 pid = bpf_get_current_pid_tgid() >> 32;
+    if (!bpf_map_lookup_elem(&tracked_pids, &pid))
+        return 0;
+
+    struct file_event_t *e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
+    if (!e)
+        return 0;
+
+    e->pid = pid;
+    e->uid = bpf_get_current_uid_gid() & 0xFFFFFFFF;
+    e->op = op;
+    e->flags = flags;
+    bpf_probe_read_user_str(&e->filename, sizeof(e->filename), filename);
+
+    bpf_ringbuf_submit(e, 0);
+    return 0;
+}
+
+// Generic sys_enter argument slots (x86_64/aarch64 syscall ABI order):
+//   openat(dfd, filename, flags, mode)     -> args[1]=filename, args[2]=flags
+//   openat2(dfd, filename, how, size)      -> args[1]=filename
+//   unlinkat(dfd, pathname, flag)          -> args[1]=pathname
+//   renameat2(olddfd, old, newdfd, new, .) -> args[3]=newname
+//   renameat(olddfd, old, newdfd, new)     -> args[3]=newname
+//   mkdirat(dfd, pathname, mode)           -> args[1]=pathname
+
+SEC("tracepoint/syscalls/sys_enter_openat")
+int handle_openat(struct trace_event_raw_sys_enter *ctx)
+{
+    return emit(OP_OPEN, (__s32)ctx->args[2], (const char *)ctx->args[1]);
+}
+
+SEC("tracepoint/syscalls/sys_enter_openat2")
+int handle_openat2(struct trace_event_raw_sys_enter *ctx)
+{
+    return emit(OP_OPEN, 0, (const char *)ctx->args[1]);
+}
+
+SEC("tracepoint/syscalls/sys_enter_unlinkat")
+int handle_unlinkat(struct trace_event_raw_sys_enter *ctx)
+{
+    return emit(OP_UNLINK, 0, (const char *)ctx->args[1]);
+}
+
+SEC("tracepoint/syscalls/sys_enter_renameat2")
+int handle_renameat2(struct trace_event_raw_sys_enter *ctx)
+{
+    return emit(OP_RENAME, 0, (const char *)ctx->args[3]);
+}
+
+SEC("tracepoint/syscalls/sys_enter_renameat")
+int handle_renameat(struct trace_event_raw_sys_enter *ctx)
+{
+    return emit(OP_RENAME, 0, (const char *)ctx->args[3]);
+}
+
+SEC("tracepoint/syscalls/sys_enter_mkdirat")
+int handle_mkdirat(struct trace_event_raw_sys_enter *ctx)
+{
+    return emit(OP_MKDIR, 0, (const char *)ctx->args[1]);
+}

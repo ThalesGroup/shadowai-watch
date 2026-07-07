@@ -169,6 +169,31 @@ class TestAgentLifecycle:
             assert ev["event_type"] == EventType.AGENT_DISCOVERED.value
             assert ev["agent_pid"] == info.pid
             assert ev["llm_provider"] == "test-provider"
+            # Remote domains get the "remote" runtime tag.
+            assert ev["llm_runtime"] == "remote"
+        finally:
+            for state in orch._agents.values():
+                state.teardown()
+
+    def test_on_agent_found_marks_local_runtime(
+        self, tmp_path, isolated_home
+    ):
+        orch = _bare_orchestrator(tmp_path)
+        info = read_process_info(os.getpid())
+        assert info is not None
+        try:
+            orch._event_log.open()
+            orch._on_agent_found(
+                info, "ollama", "local:ollama:127.0.0.1:11434"
+            )
+            orch._event_log.close()
+
+            with open(orch._event_log._log_file) as f:
+                ev = [json.loads(l) for l in f if l.strip()][0]["event"]
+            assert ev["llm_runtime"] == "local"
+            assert ev["llm_domain"] == "local:ollama:127.0.0.1:11434"
+            state = orch._agents[info.identity]
+            assert state.agent.runtime == "local"
         finally:
             for state in orch._agents.values():
                 state.teardown()

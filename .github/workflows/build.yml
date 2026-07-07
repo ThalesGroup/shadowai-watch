@@ -1,0 +1,98 @@
+name: Build
+
+# Full build pipeline: prove the committed CO-RE BPF objects are in sync with
+# their sources, that the sources still compile with the real BPF toolchain,
+# and that the wheel packages the objects. Mirrors the local pre-push hook
+# (tools/hooks/pre-push).
+on: [push, pull_request, workflow_dispatch]
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  # 1. Toolchain-free checks: the objects are committed, so most of the pipeline
+  #    needs no compiler — exactly the situation an installing user is in.
+  verify-and-package:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Install test + build dependencies
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Verify committed BPF objects are in sync with sources
+        run: python tools/verify_bpf_objects.py
+
+      - name: Run unit tests
+        timeout-minutes: 3
+        run: PYTHONPATH=. python -m pytest --color=yes tests/
+
+      - name: Build wheel (from committed objects — no BPF toolchain)
+        # No --no-build-isolation: let pip provision setuptools/wheel in an
+        # isolated build env. Python 3.12 environments don't ship setuptools,
+        # so --no-build-isolation would fail with "Cannot import
+        # setuptools.build_meta". --no-deps still skips runtime-dep resolution.
+        run: python -m pip wheel --no-deps -w dist .
+
+      - name: Confirm the wheel ships the BPF objects
+        run: python tools/check_wheel.py
+
+      - name: Upload wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheel
+          path: dist/*.whl
+
+  # 2. Prove the BPF sources still compile with a current clang. This does NOT
+  #    need bpftool: `bpftool gen object` in bpf/build.sh is only a size
+  #    optimization (it strips DWARF), and the object loads fine without it.
+  #    On GitHub runners the stock `bpftool` is a kernel-versioned wrapper that
+  #    is often absent for the runner's (azure) kernel, so we avoid it here and
+  #    compile directly with clang against a committed vmlinux.h.
+  compile-bpf:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang + libbpf headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm libbpf-dev
+
+      - name: Show toolchain versions
+        run: clang --version | head -1
+
+      - name: Compile CO-RE objects from source (clang only)
+        # Compile every bpf/*.bpf.c against the committed CI vmlinux.h fixture
+        # (bpf/ci/vmlinux.h). -Werror means any source regression fails the job.
+        # We don't run `bpftool gen object` (DWARF strip) here — that's a
+        # packaging step, not a correctness check — which is why this job needs
+        # no bpftool (unavailable for the runner's azure kernel).
+        run: |
+          for src in bpf/*.bpf.c; do
+            name="$(basename "$src" .bpf.c)"
+            echo "compiling $src"
+            clang -target bpf -g -O2 -Wall -Werror -D__TARGET_ARCH_x86 \
+              -Ibpf/ci -Ibpf -c "$src" -o "/tmp/${name}.bpf.o"
+          done
+          echo "all BPF sources compiled cleanly"
+
+      - name: Verify committed sources match the build manifest
+        # tools/verify_bpf_objects.py hashes the sources and compares to the
+        # committed manifest — this is what catches a .bpf.c edited without a
+        # rebuild. Zero-dependency, no bpftool needed.
+        run: python tools/verify_bpf_objects.py

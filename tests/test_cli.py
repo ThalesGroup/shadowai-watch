@@ -250,6 +250,43 @@ class TestVendors:
         entries = [json.loads(l) for l in result.output.strip().split("\n") if l]
         assert any(e["name"] == "openai" for e in entries)
 
+    def test_add_local_vendor(self, home):
+        add = _run([
+            "vendors", "add", "myllm", "--local", "--port", "9000",
+            "--port", "9001",
+        ])
+        assert add.exit_code == 0
+        assert "Added local vendor: myllm" in add.output
+        assert "9000,9001" in add.output
+
+        listed = _run(["vendors", "list", "--format", "json"])
+        entries = [json.loads(l) for l in listed.output.strip().split("\n") if l]
+        myllm = [e for e in entries if e["name"] == "myllm"]
+        assert len(myllm) == 1
+        assert myllm[0].get("local") is True
+        assert myllm[0]["loopback_ports"] == [9000, 9001]
+
+    def test_add_local_requires_port(self, home):
+        r = _run(["vendors", "add", "x", "--local"])
+        assert r.exit_code != 0
+        assert "--port" in r.output.lower() or "--port" in (r.stderr or "").lower()
+
+    def test_add_local_rejects_domain_arg(self, home):
+        r = _run([
+            "vendors", "add", "x", "api.x.com", "--local", "--port", "1234",
+        ])
+        assert r.exit_code != 0
+
+    def test_seed_includes_local_runtimes(self, home):
+        r = _run(["vendors", "list", "--format", "json"])
+        assert r.exit_code == 0
+        entries = [json.loads(l) for l in r.output.strip().split("\n") if l]
+        names = {e["name"] for e in entries}
+        assert "ollama" in names
+        ollama = next(e for e in entries if e["name"] == "ollama")
+        assert ollama.get("local") is True
+        assert ollama["loopback_ports"] == [11434]
+
     def test_add_and_remove_roundtrip(self, home):
         add = _run([
             "vendors", "add", "acme", "api.acme.com",

@@ -1,0 +1,102 @@
+// CO-RE eBPF: outbound-connection discovery + tree-internal network monitoring
+// via kprobe/kretprobe on tcp_v4_connect / tcp_v6_connect.
+//
+// Emits an event for every connect from a tracked PID (any destination) AND
+// every connect to port 443 from any process (for first-seen LLM discovery).
+// Struct mirrored by ConnectEvent in shadowai_watch/discovery/ebpf_connect.py.
+#include "vmlinux.h"
+#include <bpf/bpf_helpers.h>
+#include <bpf/bpf_core_read.h>
+#include <bpf/bpf_tracing.h>
+#include <bpf/bpf_endian.h>
+
+char LICENSE[] SEC("license") = "GPL";
+
+struct connect_event_t {
+    __u32 pid;
+    __u32 uid;
+    __u32 daddr_v4;
+    __u16 dport;
+    __u8 family;         // AF_INET (2) or AF_INET6 (10)
+    __u8 _pad;
+    __u8 daddr_v6[16];
+};
+
+// Pairs the entry kprobe (which has the sock*) with the ret kprobe (which has
+// the success/fail result), keyed by pid_tgid.
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 8192);
+    __type(key, __u64);
+    __type(value, __u64);
+} currsock SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 8192);
+    __type(key, __u32);
+    __type(value, __u8);
+} tracked_pids SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_RINGBUF);
+    __uint(max_entries, 1 << 20);
+} events SEC(".maps");
+
+static __always_inline int entry(struct sock *sk)
+{
+    __u64 id = bpf_get_current_pid_tgid();
+    __u64 skp = (__u64)sk;
+    bpf_map_update_elem(&currsock, &id, &skp, BPF_ANY);
+    return 0;
+}
+
+static __always_inline int ret(int retval, __u8 family)
+{
+    __u64 id = bpf_get_current_pid_tgid();
+    __u64 *skpp = bpf_map_lookup_elem(&currsock, &id);
+    if (!skpp)
+        return 0;
+    if (retval != 0) {
+        bpf_map_delete_elem(&currsock, &id);
+        return 0;
+    }
+
+    struct sock *skp = (struct sock *)*skpp;
+    __u16 dport = bpf_ntohs(BPF_CORE_READ(skp, __sk_common.skc_dport));
+    __u32 pid = id >> 32;
+    __u8 *is_tracked = bpf_map_lookup_elem(&tracked_pids, &pid);
+
+    // Emit for tracked PIDs (any dport) OR any process on 443 (discovery).
+    if (is_tracked || dport == 443) {
+        struct connect_event_t *e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
+        if (e) {
+            __builtin_memset(e, 0, sizeof(*e));
+            e->pid = pid;
+            e->uid = bpf_get_current_uid_gid() & 0xFFFFFFFF;
+            e->dport = dport;
+            e->family = family;
+            if (family == 2) {
+                e->daddr_v4 = BPF_CORE_READ(skp, __sk_common.skc_daddr);
+            } else {
+                BPF_CORE_READ_INTO(&e->daddr_v6, skp,
+                                   __sk_common.skc_v6_daddr.in6_u.u6_addr8);
+            }
+            bpf_ringbuf_submit(e, 0);
+        }
+    }
+    bpf_map_delete_elem(&currsock, &id);
+    return 0;
+}
+
+SEC("kprobe/tcp_v4_connect")
+int BPF_KPROBE(tcp_v4_connect_entry, struct sock *sk) { return entry(sk); }
+
+SEC("kretprobe/tcp_v4_connect")
+int BPF_KRETPROBE(tcp_v4_connect_ret, int retval) { return ret(retval, 2); }
+
+SEC("kprobe/tcp_v6_connect")
+int BPF_KPROBE(tcp_v6_connect_entry, struct sock *sk) { return entry(sk); }
+
+SEC("kretprobe/tcp_v6_connect")
+int BPF_KRETPROBE(tcp_v6_connect_ret, int retval) { return ret(retval, 10); }

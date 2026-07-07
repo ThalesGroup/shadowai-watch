@@ -1,0 +1,208 @@
+"""CO-RE eBPF filesystem monitoring for tracked agent trees.
+
+Emits an event on every openat/openat2/unlinkat/renameat/renameat2/mkdirat
+whose calling PID is in the shared ``tracked_pids`` BPF map. openat is
+classified as a write (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND) or a
+read based on the flags. Path noise from Python's import machinery and other
+high-frequency stdlib chatter is filtered in user space.
+
+This probe covers reads and writes anywhere on the filesystem, not just under
+the agent's CWD subtree — inotify only sees a bounded subtree.
+
+Backed by the prebuilt ``file.bpf.o`` loaded via libbpf (CO-RE); no on-host
+compiler, kernel headers, or BCC are needed. See ``bpf/build.sh``.
+"""
+
+from __future__ import annotations
+
+import logging
+import struct
+import threading
+from typing import Callable
+
+from shadowai_watch.util import libbpf_loader
+
+log = logging.getLogger(__name__)
+
+# Flags from <fcntl.h>. Kernel uses these bits identically on x86_64/aarch64.
+O_WRONLY = 0o1
+O_RDWR = 0o2
+O_CREAT = 0o100
+O_TRUNC = 0o1000
+O_APPEND = 0o2000
+
+# When any of these bits is set, treat the open() as a write.
+WRITE_FLAG_MASK = O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND
+
+OP_OPEN_READ = "open_read"
+OP_OPEN_WRITE = "open_write"
+OP_UNLINK = "unlink"
+OP_RENAME = "rename"
+OP_MKDIR = "mkdir"
+OP_RMDIR = "rmdir"
+
+_OBJ = "file"
+_PROGS = [
+    "handle_openat",
+    "handle_openat2",
+    "handle_unlinkat",
+    "handle_renameat2",
+    "handle_renameat",
+    "handle_mkdirat",
+]
+_MAP_TRACKED = "tracked_pids"
+_MAP_EVENTS = "events"
+
+# struct file_event_t { u32 pid, uid, op; s32 flags; char filename[256]; }
+# See file.bpf.c. 4*4 header bytes + 256 filename bytes.
+_HEADER_FMT = "=IIIi"
+_HEADER_SIZE = struct.calcsize(_HEADER_FMT)
+_FILENAME_LEN = 256
+_EVENT_SIZE = _HEADER_SIZE + _FILENAME_LEN
+
+
+# Paths whose reads are pure noise for an audit trail. Python's importlib
+# alone opens hundreds of these per process. We filter in user space rather
+# than in BPF because the strings are cheap to check here and the BPF
+# verifier rejects unbounded string comparisons.
+_NOISE_PREFIXES = (
+    "/usr/lib/python",
+    "/usr/local/lib/python",
+    "/opt/",
+    "/usr/lib/x86_64-linux-gnu/",
+    "/usr/lib/locale/",
+    "/usr/share/locale/",
+    "/usr/share/zoneinfo/",
+    "/etc/ld.so.",
+    "/proc/self/",
+    "/proc/",
+    "/sys/",
+    "/dev/urandom",
+    "/dev/null",
+    "/dev/tty",
+    "/dev/pts/",
+)
+
+_NOISE_SUFFIXES = (
+    ".pyc",
+    ".so",
+    "__pycache__",
+)
+
+
+def _is_noise(path: str, op: str) -> bool:
+    """Heuristic: drop read-only opens of stdlib/system files.
+
+    Writes are never dropped — every mutation is worth logging. This filter
+    only applies to `open_read`.
+    """
+    if op != OP_OPEN_READ:
+        return False
+    if path.startswith(_NOISE_PREFIXES):
+        return True
+    for suffix in _NOISE_SUFFIXES:
+        if path.endswith(suffix):
+            return True
+    return False
+
+
+def classify_open(flags: int) -> str:
+    return OP_OPEN_WRITE if flags & WRITE_FLAG_MASK else OP_OPEN_READ
+
+
+# op code (from file.bpf.c) -> operation name. OP_OPEN (1) is resolved via
+# classify_open() using the flags field.
+_OP_TO_NAME = {
+    1: None,  # OP_OPEN
+    2: OP_UNLINK,
+    3: OP_RENAME,
+    4: OP_MKDIR,
+    5: OP_RMDIR,
+}
+
+
+class EbpfFileProbe:
+    """eBPF-based file monitoring via syscalls:sys_enter_openat and friends.
+
+    Each probe object owns its own ``tracked_pids`` map. Callers keep that map
+    populated (via ``add_pid``/``remove_pid``) as agents come and go; the
+    orchestrator propagates new tree children across the execve/file/connect
+    probes.
+    """
+
+    def __init__(self):
+        self._obj: libbpf_loader.BpfObject | None = None
+        self._thread: threading.Thread | None = None
+        self._stop = threading.Event()
+        self._callback: Callable[[int, str, str, int], None] | None = None
+
+    def is_available(self) -> bool:
+        reason = libbpf_loader.try_load(_OBJ, _PROGS)
+        if reason is not None:
+            log.debug("EbpfFileProbe unavailable: %s", reason)
+            return False
+        return True
+
+    def start(self, on_event: Callable[[int, str, str, int], None]) -> None:
+        """Start the probe. `on_event(pid, path, operation, uid)` fires per event."""
+        self._callback = on_event
+
+        obj = libbpf_loader.BpfObject(_OBJ)
+        obj.open()
+        obj.load()
+        obj.attach_all(_PROGS)
+        obj.open_ringbuf(_MAP_EVENTS, self._handle_sample)
+        self._obj = obj
+
+        self._thread = threading.Thread(
+            target=self._poll_loop, daemon=True, name="ebpf-file"
+        )
+        self._thread.start()
+        log.info("eBPF file probe started")
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=5)
+        if self._obj:
+            self._obj.close()
+            self._obj = None
+
+    def add_pid(self, pid: int) -> None:
+        if self._obj is None:
+            return
+        self._obj.map_update_u32_u8(_MAP_TRACKED, pid, 1)
+
+    def remove_pid(self, pid: int) -> None:
+        if self._obj is None:
+            return
+        self._obj.map_delete_u32(_MAP_TRACKED, pid)
+
+    def _poll_loop(self):
+        while not self._stop.is_set():
+            try:
+                rc = self._obj.poll(100)
+                if rc < 0:
+                    log.error("eBPF file poll error rc=%d", rc)
+                    break
+            except Exception as e:
+                log.error("eBPF file poll error: %s", e)
+                break
+
+    def _handle_sample(self, data: bytes):
+        if len(data) < _HEADER_SIZE:
+            return
+        pid, uid, op, flags = struct.unpack_from(_HEADER_FMT, data, 0)
+        raw_name = data[_HEADER_SIZE:_EVENT_SIZE]
+        path = raw_name.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+
+        if op == 1:
+            operation = classify_open(flags)
+        else:
+            operation = _OP_TO_NAME.get(op)
+            if operation is None:
+                return
+        if _is_noise(path, operation):
+            return
+        if self._callback:
+            self._callback(pid, path, operation, uid)

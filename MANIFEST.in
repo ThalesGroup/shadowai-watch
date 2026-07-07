@@ -1,0 +1,2 @@
+include shadowai_watch/bpf_obj/*.bpf.o
+recursive-include bpf *.bpf.c build.sh

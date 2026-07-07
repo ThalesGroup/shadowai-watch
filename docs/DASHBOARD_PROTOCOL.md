@@ -109,7 +109,7 @@ Every event is wrapped in this envelope:
 | `session_id` | string (UUID) | **New per shadowai_watch process invocation.** Use to separate concurrent or successive runs on the same host. |
 | `agent_session_id` | string (UUID) | Deterministic UUID derived from `(agent_pid, agent_start_time)` within the session. Use to follow a single monitored AI agent across all of its events. |
 | `event.timestamp` | string | ISO 8601, UTC, millisecond precision (`2026-06-30T10:42:00.123+00:00`). |
-| `event.event_type` | string | One of: `agent_discovered`, `command_executed`, `file_modified`, `network_connection`, `agent_exited`. |
+| `event.event_type` | string | One of: `agent_discovered`, `command_executed`, `file_modified`, `file_accessed`, `network_connection`, `agent_exited`. |
 | `event.agent_pid` | integer | Linux PID of the discovered AI-agent root process. |
 | `event.agent_start_time` | integer | `/proc/<pid>/stat` field 22 (clock ticks since boot). Combined with `agent_pid` uniquely identifies a process across PID reuse. |
 | `event.*` | (varies) | Event-type-specific fields. See Section 5. |
@@ -163,8 +163,9 @@ LLM endpoint.
 | `agent_exe` | string | Resolved `/proc/<pid>/exe`. |
 | `agent_cwd` | string | Working directory at discovery time. |
 | `agent_uid` | integer | Process owner UID. |
-| `llm_provider` | string | Vendor key, e.g. `"openai"`, `"anthropic"`. |
-| `llm_domain` | string | Domain matched, e.g. `"api.openai.com"`. |
+| `llm_provider` | string | Vendor key, e.g. `"openai"`, `"anthropic"`, `"ollama"`. |
+| `llm_domain` | string | For remote vendors, the domain matched, e.g. `"api.openai.com"`. For local runtimes, a synthetic descriptor of the form `"local:<vendor>:<ip>:<port>"`, e.g. `"local:ollama:127.0.0.1:11434"`. |
+| `llm_runtime` | string | `"remote"` when the agent connected to a public provider endpoint; `"local"` when it connected to a locally-hosted runtime (Ollama, LM Studio, llama.cpp server, vLLM, …) on `127.0.0.1` or `::1`. Dashboards can use this to render on-host inference distinctly from external API traffic. |
 
 ### 5.2 `command_executed`
 
@@ -182,26 +183,51 @@ A child process spawned under the tracked agent.
 
 ### 5.3 `file_modified`
 
-Filesystem change inside the agent's working tree (inotify-driven).
+Filesystem write, create, delete, or rename by any process in the tracked
+agent tree. Emitted by inotify (for paths inside the watched CWD subtree)
+and by the eBPF `openat`/`unlinkat`/`renameat`/`mkdirat` probe (for any
+path the tracked PIDs touch, including outside the CWD subtree).
 
 | Field | Type | Description |
 |---|---|---|
 | `path` | string | Absolute path of the affected file. |
-| `operation` | string | One of `CREATE`, `OPEN`, `MODIFY`, `CLOSE`, `DELETE`. |
+| `operation` | string | One of `create`, `modify`, `close_write`, `moved_from`, `moved_to`, `delete`, `open_write`, `unlink`, `rename`, `mkdir`. Legacy: `CREATE`, `OPEN`, `MODIFY`, `CLOSE`, `DELETE` from older builds. |
+| `process_pid` | integer | PID that performed the operation (eBPF path only; absent for inotify). |
 | `agent_uid` | integer | Owner UID. |
+| `process_tree_depth` | integer | Depth from the agent root (eBPF path only). |
+
+### 5.3a `file_accessed`
+
+File **read** (open with read-only flags) by any process in the tracked
+agent tree. Emitted only by the eBPF file probe; not produced by inotify.
+High-volume system paths (Python stdlib, `/proc`, `/sys`, `/dev/urandom`,
+`.pyc`, `.so`) are filtered out of this event stream.
+
+| Field | Type | Description |
+|---|---|---|
+| `path` | string | Absolute path of the file that was opened. |
+| `operation` | string | Always `open_read`. |
+| `process_pid` | integer | PID that opened the file. |
+| `agent_uid` | integer | Owner UID. |
+| `process_tree_depth` | integer | Depth from the agent root. |
 
 ### 5.4 `network_connection`
 
 Outbound TCP connection observed from the agent or one of its children.
+Emitted by `/proc/net/tcp` polling (only for `ESTABLISHED` sockets that
+were live at scan time) and by the eBPF connect probe (for every
+outbound `connect()` from a tracked PID, including sub-poll flows to
+localhost, RFC1918 destinations, and any port).
 
 | Field | Type | Description |
 |---|---|---|
 | `process_pid` | integer | PID that opened the connection. |
 | `remote_ip` | string | Destination IP. |
 | `remote_port` | integer | Destination port. |
-| `remote_hostname` | string | DNS hostname if known (may be empty). |
-| `local_port` | integer | Source port. |
-| `state` | string | TCP state, typically `ESTABLISHED`. |
+| `remote_hostname` | string | DNS hostname if known (equal to `remote_ip` for eBPF-sourced events). |
+| `local_port` | integer | Source port. Absent on eBPF-sourced events. |
+| `state` | string | `ESTABLISHED` for polled events, `SYN_SENT` for eBPF events (fired at `connect()` return). |
+| `source` | string | Absent (polling) or `"ebpf"` (kernel probe). |
 | `agent_uid` | integer | Owner UID. |
 | `process_tree_depth` | integer | Depth from the agent root. |
 

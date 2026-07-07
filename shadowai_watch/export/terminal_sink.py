@@ -83,12 +83,16 @@ def format_event_detail(event: dict[str, Any]) -> str:
         cmdline = event.get("agent_cmdline", []) or []
         domain = event.get("llm_domain", "?")
         provider = event.get("llm_provider", "?")
-        return f"{' '.join(cmdline[:4])} -> {domain} ({provider})"
+        runtime = event.get("llm_runtime")
+        tag = f" [{runtime}]" if runtime == "local" else ""
+        return f"{' '.join(cmdline[:4])} -> {domain} ({provider}){tag}"
     if etype == "command_executed":
         cmdline = event.get("process_cmdline", []) or []
         return " ".join(cmdline[:4])
     if etype == "file_modified":
         return f"{event.get('operation', '?')} {event.get('path', '?')}"
+    if etype == "file_accessed":
+        return f"{event.get('operation', 'read')} {event.get('path', '?')}"
     if etype == "network_connection":
         host = event.get("remote_hostname") or event.get("remote_ip") or "?"
         port = event.get("remote_port", "?")

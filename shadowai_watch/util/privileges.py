@@ -41,11 +41,14 @@ class Privileges:
 
         can_ebpf = False
         if is_root:
+            # CO-RE path: probe that libbpf is present and the execve object
+            # actually loads+attaches against this kernel. This is the real
+            # gate — it exercises BTF relocation and the verifier, unlike a
+            # bare import check.
             try:
-                from bcc import BPF
-                b = BPF(text='int kprobe__sys_getpid(void *ctx) { return 0; }')
-                b.cleanup()
-                can_ebpf = True
+                from shadowai_watch.util.libbpf_loader import try_load
+                if try_load("execve", ["handle_exec", "handle_fork"]) is None:
+                    can_ebpf = True
             except Exception:
                 pass
 
@@ -78,7 +81,7 @@ class Privileges:
         print(f"  [{status(True)}] Same-UID process monitoring")
         print(f"  [{status(True)}] File monitoring (inotify)")
         print(f"  [{status(self.can_net_raw)}] AF_PACKET socket (SNI backend, requires CAP_NET_RAW)")
-        print(f"  [{status(self.can_ebpf)}] eBPF probes (requires root/CAP_BPF)")
+        print(f"  [{status(self.can_ebpf)}] eBPF probes (CO-RE via libbpf; requires root/CAP_BPF + kernel BTF)")
 
         if not self.is_root:
             print("  Note: Running as non-root. Only same-UID agents will be monitored.")

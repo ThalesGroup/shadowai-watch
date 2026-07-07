@@ -116,11 +116,19 @@ def watch(ctx, mode, interval, dns_interval, watch_depth,
 
     enabled: list[str] = ["polling"] if want_polling else []
 
+    is_auto = config.mode == "auto"
+
     if want_sni:
         sniffer = SniSniffer(orchestrator.vendors)
         if sniffer.is_available():
             orchestrator.add_scanner(sniffer)
             enabled.append("sni")
+        elif is_auto:
+            click.echo(
+                "NOTE: SNI backend unavailable (CAP_NET_RAW not granted). "
+                "Continuing without it.",
+                err=True,
+            )
         else:
             click.echo(
                 "ERROR: --mode {} requested SNI backend, but CAP_NET_RAW is not available.\n"
@@ -135,15 +143,31 @@ def watch(ctx, mode, interval, dns_interval, watch_depth,
 
     if want_ebpf:
         probe = EbpfConnectProbe(orchestrator._dns, orchestrator.vendors)
-        if probe.is_available():
+        ebpf_available = probe.is_available()
+        if ebpf_available:
             orchestrator.add_scanner(probe)
-            enabled.append("ebpf")
+            orchestrator.register_ebpf_connect(probe)
+            enabled.append("ebpf-connect")
+            if orchestrator.enable_ebpf_execve():
+                enabled.append("ebpf-execve")
+            if orchestrator.enable_ebpf_file():
+                enabled.append("ebpf-file")
+        elif is_auto:
+            click.echo(
+                "NOTE: eBPF backends unavailable (need root/CAP_BPF, libbpf.so.1, "
+                "and kernel BTF). Continuing with polling only.\n"
+                "      To enable kernel-level capture:\n"
+                "        sudo apt-get install libbpf1   # if libbpf is missing\n"
+                "        sudo -E python3 -m shadowai_watch watch --mode auto",
+                err=True,
+            )
         else:
             click.echo(
-                "ERROR: --mode {} requested eBPF backend, but BCC is unavailable\n"
-                "  (either not importable, or kernel rejected the BPF load).\n"
-                "  Run as root with BCC installed:\n"
-                "    sudo apt-get install bpfcc-tools python3-bpfcc linux-headers-$(uname -r)\n"
+                "ERROR: --mode {} requested eBPF backend, but it could not be loaded.\n"
+                "  Requires: root/CAP_BPF, libbpf.so.1, and kernel BTF\n"
+                "  (CONFIG_DEBUG_INFO_BTF=y — standard on modern kernels).\n"
+                "  Fix:\n"
+                "    sudo apt-get install libbpf1   # or: dnf install libbpf\n"
                 "    sudo -E python3 -m shadowai_watch watch --mode {}".format(
                     config.mode, config.mode
                 ),
@@ -151,9 +175,6 @@ def watch(ctx, mode, interval, dns_interval, watch_depth,
             )
             if not enabled:
                 sys.exit(2)
-
-        if orchestrator.enable_ebpf_execve():
-            enabled.append("ebpf-execve")
 
     if not enabled:
         click.echo(
@@ -195,13 +216,16 @@ def scan(ctx, fmt):
     config: ShadowAIWatchConfig = ctx.obj["config"]
 
     from shadowai_watch.discovery.dns_resolver import DnsResolver
+    from shadowai_watch.discovery.local_loopback_scanner import LocalLoopbackScanner
     from shadowai_watch.discovery.proc_scanner import ProcNetScanner
 
     dns = DnsResolver(config.provider_domains, config.dns_interval)
     dns.resolve_all()
 
-    scanner = ProcNetScanner(dns)
-    discovered = scanner.scan_once()
+    vendors = _vendor_store(ctx)
+    scanner = ProcNetScanner(dns, vendors)
+    local_scanner = LocalLoopbackScanner(vendors)
+    discovered = scanner.scan_once() + local_scanner.scan_once()
 
     if not discovered:
         click.echo("No AI agent processes detected.")
@@ -284,7 +308,10 @@ def log_cmd(ctx, agent_pid, event_types, follow, fmt):
 @main.command()
 @click.pass_context
 def domains(ctx):
-    """List LLM provider domains being tracked."""
+    """List LLM provider domains being tracked (remote vendors only).
+
+    Local runtimes have no DNS surface; use `vendors list` to see them.
+    """
     config: ShadowAIWatchConfig = ctx.obj["config"]
 
     for provider, domain_list in sorted(config.provider_domains.items()):
@@ -383,6 +410,7 @@ def _vendor_store(ctx) -> "VendorStore":
         known_path=config.known_vendors_file,
         ignored_path=config.ignored_vendors_file,
         seed_known=config.provider_domains,
+        seed_local=config.local_runtimes,
     )
     store.load()
     return store
@@ -404,21 +432,57 @@ def vendors_list(ctx, fmt):
         for e in entries:
             click.echo(json.dumps(e.to_dict()))
         return
-    click.echo(f"{'NAME':<16} {'DOMAIN PATTERN':<40} CMDLINE PATTERN")
+    click.echo(f"{'NAME':<20} {'KIND':<7} {'MATCH':<44} CMDLINE PATTERN")
     click.echo("-" * 90)
     for e in entries:
-        click.echo(f"{e.name:<16} {e.domain_pattern:<40} {e.cmdline_pattern or ''}")
+        if e.local:
+            kind = "local"
+            match = "loopback:" + ",".join(str(p) for p in e.loopback_ports)
+        else:
+            kind = "remote"
+            match = e.domain_pattern or ""
+        click.echo(f"{e.name:<20} {kind:<7} {match:<44} {e.cmdline_pattern or ''}")
 
 
 @vendors.command("add")
 @click.argument("name")
-@click.argument("domain")
+@click.argument("domain", required=False)
 @click.option("--cmdline", default=None, help="Optional cmdline glob (fnmatch)")
+@click.option(
+    "--local", "is_local", is_flag=True,
+    help="Register a local-runtime vendor (loopback + port match) instead of a domain match.",
+)
+@click.option(
+    "--port", "ports", type=int, multiple=True,
+    help="Loopback port for a --local vendor (repeatable).",
+)
 @click.pass_context
-def vendors_add(ctx, name, domain, cmdline):
-    """Add a known AI vendor: NAME DOMAIN [--cmdline GLOB]."""
+def vendors_add(ctx, name, domain, cmdline, is_local, ports):
+    """Add a known AI vendor.
+
+    Remote (default):  shadowai-watch vendors add NAME DOMAIN [--cmdline GLOB]
+    Local runtime:     shadowai-watch vendors add NAME --local --port PORT [--port ...]
+    """
     from shadowai_watch.discovery.vendors import KnownVendor
     store = _vendor_store(ctx)
+
+    if is_local:
+        if not ports:
+            raise click.UsageError("--local requires at least one --port PORT")
+        if domain is not None:
+            raise click.UsageError("--local does not take a DOMAIN argument")
+        vendor = KnownVendor(
+            name=name, local=True, loopback_ports=tuple(ports),
+            cmdline_pattern=cmdline,
+        )
+        store.add_known(vendor)
+        click.echo(
+            f"Added local vendor: {name} -> loopback:{','.join(str(p) for p in ports)}"
+        )
+        return
+
+    if domain is None:
+        raise click.UsageError("DOMAIN is required for a remote vendor (or use --local)")
     store.add_known(
         KnownVendor(name=name, domain_pattern=domain, cmdline_pattern=cmdline)
     )
@@ -522,10 +586,14 @@ def _print_entry(entry: dict, fmt: str):
         detail = " ".join(ev.get("process_cmdline", [])[:4])
     elif etype == "file_modified":
         detail = f"{ev.get('operation', '?')} {ev.get('path', '?')}"
+    elif etype == "file_accessed":
+        detail = f"{ev.get('operation', 'read')} {ev.get('path', '?')}"
     elif etype == "network_connection":
         detail = f"{ev.get('remote_hostname', ev.get('remote_ip', '?'))}:{ev.get('remote_port', '?')}"
     elif etype == "agent_discovered":
-        detail = f"{ev.get('llm_domain', '?')} ({ev.get('llm_provider', '?')})"
+        runtime = ev.get("llm_runtime")
+        tag = f" [{runtime}]" if runtime == "local" else ""
+        detail = f"{ev.get('llm_domain', '?')} ({ev.get('llm_provider', '?')}){tag}"
     elif etype == "agent_exited":
         detail = f"duration={ev.get('duration_seconds', '?')}s"
     click.echo(f"{ts} [{etype:<20}] PID {pid}: {detail}")
