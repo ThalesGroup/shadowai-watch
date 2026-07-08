@@ -29,7 +29,21 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
-    print(f"OK: {whl} ships {len(objs)} BPF objects: {sorted(objs)}")
+
+    # The bundled libbpf.so.1 lets eBPF work where the distro libbpf is too old.
+    libs = [n for n in names if "libbpf_bundle" in n and n.endswith(".so.1")]
+    if not libs:
+        print(
+            f"FAIL: {whl} does not ship a bundled libbpf.so.1 "
+            f"(run tools/fetch_libbpf_bundle.sh)",
+            file=sys.stderr,
+        )
+        return 1
+
+    print(
+        f"OK: {whl} ships {len(objs)} BPF objects and bundled libbpf: "
+        f"{sorted(objs)} + {libs}"
+    )
     return 0
 
 

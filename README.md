@@ -34,22 +34,20 @@ Choose how much the watcher sees with `--mode` (default `auto` picks the best av
 | `sni` | `CAP_NET_RAW` | Adds outbound connection details from TLS traffic. |
 | `ebpf` | root, and `libbpf` | Everything, in full: every subprocess, every file read/write anywhere, every connection — including short-lived ones polling would miss. |
 
-For the deepest visibility, run with eBPF:
+For the deepest visibility, run with eBPF (needs root):
 
 ```bash
 sudo -E shadowai-watch watch --mode ebpf
 ```
 
-eBPF needs **libbpf ≥ 1.0** (and root). It's preinstalled on Ubuntu 24.04+, Debian 12+, Fedora, and Amazon Linux 2023. If eBPF isn't available, the watcher automatically falls back to polling and prints the exact reason. To install libbpf:
+eBPF needs **libbpf ≥ 1.0**. A compatible `libbpf.so.1` is **bundled in the package**, so `--mode ebpf` works out of the box on most systems — including ones whose distro libbpf is too old (e.g. Ubuntu 22.04 ships only libbpf 0.5.0). The loader uses your system libbpf when it's new enough and falls back to the bundled copy otherwise. If eBPF still can't load, the watcher falls back to polling and prints the exact reason.
+
+Overrides, if you ever need them:
 
 ```bash
-sudo apt-get install libbpf1     # Debian/Ubuntu (24.04+/12+)
-sudo dnf install libbpf          # Fedora/RHEL
+# use a specific libbpf instead of system/bundled:
+sudo -E SHADOWAI_WATCH_LIBBPF=/path/to/libbpf.so.1 shadowai-watch watch --mode ebpf
 ```
-
-Already installed? Check with `ldconfig -p | grep libbpf` — you want `libbpf.so.1`.
-
-> **Ubuntu 22.04 note:** its stock `libbpf0` (0.5.0) is **too old** — it can't read a modern kernel's BTF, so eBPF won't load. Install `libbpf1` from `jammy-backports`, run on 24.04+, or point `SHADOWAI_WATCH_LIBBPF` at a `libbpf.so.1` ≥ 1.0. Until then, polling mode works with no extra setup.
 
 ### Why
 
