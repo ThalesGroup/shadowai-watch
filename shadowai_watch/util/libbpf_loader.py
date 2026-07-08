@@ -123,11 +123,31 @@ def _configure_prototypes(lib: ctypes.CDLL) -> None:
     _silence_libbpf(lib)
 
 
+# libbpf's print callback is printf-style: int (*)(level, const char *fmt,
+# va_list ap). The message is NOT pre-formatted — fmt still contains %s/%d and
+# the arguments live in `ap`. We expand it with libc's vsnprintf; otherwise the
+# logs are useless "%s %d" templates that hide the real error.
 _PRINT_CALLBACK = ctypes.CFUNCTYPE(
     ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p
 )
 # Keep a reference so the callback isn't garbage-collected while libbpf holds it.
 _kept_print_cb: ctypes.CFUNCTYPE | None = None
+_libc: ctypes.CDLL | None = None
+
+
+def _get_libc() -> ctypes.CDLL | None:
+    global _libc
+    if _libc is None:
+        try:
+            _libc = ctypes.CDLL("libc.so.6", use_errno=True)
+            # int vsnprintf(char *str, size_t size, const char *fmt, va_list ap)
+            _libc.vsnprintf.restype = ctypes.c_int
+            _libc.vsnprintf.argtypes = [
+                ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_void_p
+            ]
+        except (OSError, AttributeError):
+            _libc = None
+    return _libc
 
 
 def _silence_libbpf(lib: ctypes.CDLL) -> None:
@@ -138,9 +158,19 @@ def _silence_libbpf(lib: ctypes.CDLL) -> None:
     except AttributeError:
         return
 
-    def _sink(level, msg, _ctx):
-        if msg:
-            log.debug("libbpf: %s", msg.decode("utf-8", "replace").rstrip())
+    def _sink(level, fmt, ap):
+        if not fmt:
+            return 0
+        libc = _get_libc()
+        if libc is not None and ap:
+            buf = ctypes.create_string_buffer(1024)
+            libc.vsnprintf(buf, len(buf), fmt, ap)
+            text = buf.value.decode("utf-8", "replace").rstrip()
+        else:
+            # No libc/va_list — fall back to the raw format string.
+            text = fmt.decode("utf-8", "replace").rstrip()
+        if text:
+            log.debug("libbpf: %s", text)
         return 0
 
     _kept_print_cb = _PRINT_CALLBACK(_sink)
