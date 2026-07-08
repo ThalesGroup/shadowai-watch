@@ -62,6 +62,62 @@ class TestTryLoadShortCircuit:
         assert L.try_load("execve", ["handle_exec"]) == "nope"
 
 
+class TestLibbpfVersionGate:
+    """libbpf < 1.0 can't parse modern kernel BTF (ENUM64); it must be rejected."""
+
+    class _FakeOldLib:
+        # 0.x libs lack libbpf_major_version — ctypes raises AttributeError.
+        def __getattr__(self, name):
+            if name in ("libbpf_major_version", "libbpf_minor_version"):
+                raise AttributeError(name)
+            raise AttributeError(name)
+
+    class _FakeNewLib:
+        class _Fn:
+            def __init__(self, v):
+                self._v = v
+                self.restype = None
+            def __call__(self):
+                return self._v
+        def __init__(self, major, minor):
+            self.libbpf_major_version = self._Fn(major)
+            self.libbpf_minor_version = self._Fn(minor)
+
+    def test_version_of_old_lib_is_none(self):
+        assert L._libbpf_version(self._FakeOldLib()) is None
+
+    def test_version_of_new_lib(self):
+        assert L._libbpf_version(self._FakeNewLib(1, 3)) == (1, 3)
+
+    def test_old_libbpf_rejected_with_actionable_message(self, monkeypatch):
+        # Only an 0.x lib is loadable → _load_libbpf must raise, not accept it.
+        monkeypatch.setattr(L, "_candidate_libbpf_paths", lambda: ["libbpf.so.0"])
+        monkeypatch.setattr(
+            L.ctypes, "CDLL", lambda *a, **k: self._FakeOldLib()
+        )
+        monkeypatch.setattr(L, "_lib", None)
+        with pytest.raises(L.LibbpfUnavailable) as ei:
+            L._load_libbpf()
+        msg = str(ei.value)
+        assert "1.0" in msg and "libbpf1" in msg
+
+    def test_prefers_new_lib_over_old(self, monkeypatch):
+        # An old lib first, a new one second → the new one wins.
+        monkeypatch.setattr(
+            L, "_candidate_libbpf_paths", lambda: ["old", "new"]
+        )
+        old, new = self._FakeOldLib(), self._FakeNewLib(1, 3)
+        loaded = {"old": old, "new": new}
+        monkeypatch.setattr(L.ctypes, "CDLL", lambda p, **k: loaded[p])
+        monkeypatch.setattr(L, "_configure_prototypes", lambda lib: None)
+        monkeypatch.setattr(L, "_lib", None)
+        assert L._load_libbpf() is new
+
+    def test_env_override_in_candidates(self, monkeypatch):
+        monkeypatch.setenv("SHADOWAI_WATCH_LIBBPF", "/custom/libbpf.so.1")
+        assert L._candidate_libbpf_paths()[0] == "/custom/libbpf.so.1"
+
+
 class TestEventStructSizes:
     """The Python decoders must match the C struct layouts byte-for-byte."""
 
