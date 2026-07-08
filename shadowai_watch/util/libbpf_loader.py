@@ -120,13 +120,16 @@ def _load_libbpf() -> ctypes.CDLL:
     if too_old_seen:
         raise LibbpfUnavailable(
             "the only libbpf found is older than 1.0, which cannot read a "
-            "modern kernel's BTF (BTF_KIND_ENUM64), so eBPF/CO-RE cannot work. "
-            "Install libbpf >= 1.0:\n"
-            "  Ubuntu 24.04+/Debian 12+: sudo apt-get install libbpf1\n"
-            "  Ubuntu 22.04: the stock libbpf0 is too old — install libbpf1 from\n"
-            "    jammy-backports, or run on a newer release.\n"
-            "  Fedora/RHEL: sudo dnf install libbpf\n"
-            "  Or point SHADOWAI_WATCH_LIBBPF at a libbpf.so.1 >= 1.0.\n"
+            "modern kernel's BTF (BTF_KIND_ENUM64), so eBPF/CO-RE cannot work.\n"
+            "A compatible libbpf.so.1 is normally bundled with this package; if "
+            "you are seeing this, the bundle is missing. Fix with any of:\n"
+            "  - reinstall the package (it ships a bundled libbpf.so.1), or\n"
+            "  - install libbpf >= 1.0:\n"
+            "      Ubuntu 24.04+/Debian 12+: sudo apt-get install libbpf1\n"
+            "      Fedora/RHEL:              sudo dnf install libbpf\n"
+            "      Ubuntu 22.04 has no libbpf1 in apt — grab the Ubuntu 23.04\n"
+            "      (lunar) .deb (libbpf1 1.1.0, glibc 2.28) and dpkg -i it, or\n"
+            "  - point SHADOWAI_WATCH_LIBBPF at a libbpf.so.1 >= 1.0.\n"
             f"  (last: {last_err})"
         )
     raise LibbpfUnavailable(

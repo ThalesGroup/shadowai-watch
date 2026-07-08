@@ -1,0 +1,13 @@
+The file libbpf.so.1 in this directory is an unmodified redistribution of
+libbpf, extracted from the Ubuntu 23.04 (lunar) package libbpf1 1.1.0-1
+(libbpf1_1.1.0-1_amd64.deb).
+
+libbpf is dual-licensed under LGPL-2.1 OR BSD-2-Clause.
+Upstream: https://github.com/libbpf/libbpf
+
+It is bundled here (see tools/fetch_libbpf_bundle.sh) so shadowai-watch's
+eBPF backend works on systems whose distro libbpf is older than 1.0 and
+therefore cannot parse a modern kernel's BTF. The loader prefers the system
+libbpf when it is >= 1.0 and uses this bundled copy only as a fallback.
+
+To rebuild/refresh: ./tools/fetch_libbpf_bundle.sh
