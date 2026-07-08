@@ -153,24 +153,21 @@ def watch(ctx, mode, interval, dns_interval, watch_depth,
             if orchestrator.enable_ebpf_file():
                 enabled.append("ebpf-file")
         elif is_auto:
+            reason = getattr(probe, "unavailable_reason", None) or (
+                "need root/CAP_BPF, libbpf >= 1.0, and kernel BTF"
+            )
             click.echo(
-                "NOTE: eBPF backends unavailable (need root/CAP_BPF, libbpf.so.1, "
-                "and kernel BTF). Continuing with polling only.\n"
-                "      To enable kernel-level capture:\n"
-                "        sudo apt-get install libbpf1   # if libbpf is missing\n"
-                "        sudo -E python3 -m shadowai_watch watch --mode auto",
+                "NOTE: eBPF backends unavailable. Continuing with polling only.\n"
+                "      Reason: {}".format(reason),
                 err=True,
             )
         else:
+            reason = getattr(probe, "unavailable_reason", None) or (
+                "requires root/CAP_BPF, libbpf >= 1.0, and kernel BTF"
+            )
             click.echo(
                 "ERROR: --mode {} requested eBPF backend, but it could not be loaded.\n"
-                "  Requires: root/CAP_BPF, libbpf.so.1, and kernel BTF\n"
-                "  (CONFIG_DEBUG_INFO_BTF=y — standard on modern kernels).\n"
-                "  Fix:\n"
-                "    sudo apt-get install libbpf1   # or: dnf install libbpf\n"
-                "    sudo -E python3 -m shadowai_watch watch --mode {}".format(
-                    config.mode, config.mode
-                ),
+                "  Reason: {}".format(config.mode, reason),
                 err=True,
             )
             if not enabled:

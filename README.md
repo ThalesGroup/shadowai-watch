@@ -40,12 +40,16 @@ For the deepest visibility, run with eBPF:
 sudo -E shadowai-watch watch --mode ebpf
 ```
 
-`libbpf` is preinstalled on most modern distros. If eBPF isn't available, the watcher automatically falls back to polling. To install `libbpf`:
+eBPF needs **libbpf ≥ 1.0** (and root). It's preinstalled on Ubuntu 24.04+, Debian 12+, Fedora, and Amazon Linux 2023. If eBPF isn't available, the watcher automatically falls back to polling and prints the exact reason. To install libbpf:
 
 ```bash
-sudo apt-get install libbpf1     # Debian/Ubuntu
+sudo apt-get install libbpf1     # Debian/Ubuntu (24.04+/12+)
 sudo dnf install libbpf          # Fedora/RHEL
 ```
+
+Already installed? Check with `ldconfig -p | grep libbpf` — you want `libbpf.so.1`.
+
+> **Ubuntu 22.04 note:** its stock `libbpf0` (0.5.0) is **too old** — it can't read a modern kernel's BTF, so eBPF won't load. Install `libbpf1` from `jammy-backports`, run on 24.04+, or point `SHADOWAI_WATCH_LIBBPF` at a `libbpf.so.1` ≥ 1.0. Until then, polling mode works with no extra setup.
 
 ### Why
 

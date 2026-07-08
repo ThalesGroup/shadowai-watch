@@ -61,6 +61,9 @@ class EbpfConnectProbe:
         self._on_tracked_connect: Callable[[int, str, int], None] | None = None
         self._tracked_pids: set[int] = set()
         self._seen_agents: set[tuple[int, int]] = set()
+        # Human-readable reason set by is_available() when it returns False, so
+        # the CLI can tell the operator exactly what to fix.
+        self.unavailable_reason: str | None = None
 
     def is_available(self) -> bool:
         """Prove the prebuilt object loads and attaches on this kernel.
@@ -70,6 +73,7 @@ class EbpfConnectProbe:
         Requires root/CAP_BPF (and CAP_NET_ADMIN for the kprobes).
         """
         reason = libbpf_loader.try_load(_OBJ, _PROGS)
+        self.unavailable_reason = reason
         if reason is not None:
             log.debug("EbpfConnectProbe unavailable: %s", reason)
             return False

@@ -30,31 +30,105 @@ log = logging.getLogger(__name__)
 # Directory holding the prebuilt CO-RE objects shipped in the wheel.
 _BPF_OBJ_DIR = Path(__file__).resolve().parent.parent / "bpf_obj"
 
-_LIBBPF_SONAMES = ("libbpf.so.1", "libbpf.so", "libbpf.so.0")
+# Optional directory where a bundled libbpf.so.1 may be shipped/dropped in.
+# Lets an operator (or a future wheel) provide a known-good libbpf without
+# touching system packages: put libbpf.so.1 here, or point SHADOWAI_WATCH_LIBBPF
+# at one.
+_BUNDLED_LIB_DIR = Path(__file__).resolve().parent.parent / "libbpf_bundle"
+
+# System sonames to try, newest ABI first. libbpf.so.1 == libbpf >= 1.0.
+_LIBBPF_SONAMES = ("libbpf.so.1", "libbpf.so.0", "libbpf.so")
+
+# libbpf 0.x cannot parse BTF_KIND_ENUM64, which every kernel >= ~6.0 emits in
+# /sys/kernel/btf/vmlinux. On such kernels a 0.x libbpf fails to load kernel BTF
+# ("Unsupported BTF_KIND:19"), so CO-RE cannot work. We therefore require >= 1.0.
+_MIN_MAJOR = 1
 
 
 class LibbpfUnavailable(RuntimeError):
-    """Raised when libbpf.so or a prebuilt object cannot be loaded."""
+    """Raised when a usable libbpf.so or a prebuilt object cannot be loaded."""
 
 
 _lib: ctypes.CDLL | None = None
 
 
+def _libbpf_version(lib: ctypes.CDLL) -> tuple[int, int] | None:
+    """Return (major, minor) if the lib exposes version symbols, else None.
+
+    libbpf_major_version() / libbpf_minor_version() exist only in libbpf >= 1.0.
+    Their absence is itself the signal that we're looking at an 0.x library.
+    """
+    try:
+        lib.libbpf_major_version.restype = ctypes.c_uint32
+        lib.libbpf_minor_version.restype = ctypes.c_uint32
+    except AttributeError:
+        return None
+    return int(lib.libbpf_major_version()), int(lib.libbpf_minor_version())
+
+
+def _candidate_libbpf_paths() -> list[str]:
+    """Ordered list of libbpf paths/sonames to try.
+
+    1. $SHADOWAI_WATCH_LIBBPF  — explicit operator override (path to a .so)
+    2. bundled libbpf.so.1     — shipped alongside the package, if present
+    3. system sonames          — whatever the distro provides
+    """
+    candidates: list[str] = []
+    override = os.environ.get("SHADOWAI_WATCH_LIBBPF")
+    if override:
+        candidates.append(override)
+    bundled = _BUNDLED_LIB_DIR / "libbpf.so.1"
+    if bundled.exists():
+        candidates.append(str(bundled))
+    candidates.extend(_LIBBPF_SONAMES)
+    return candidates
+
+
 def _load_libbpf() -> ctypes.CDLL:
-    """Locate and bind libbpf, caching the handle. Raises LibbpfUnavailable."""
+    """Locate and bind a USABLE libbpf (>= 1.0), caching the handle.
+
+    Prefers, in order: $SHADOWAI_WATCH_LIBBPF, a bundled libbpf.so.1, then
+    system sonames. A libbpf that loads but is too old (0.x) is skipped with a
+    recorded reason rather than accepted — accepting it yields a cryptic
+    kernel-BTF failure later on modern kernels.
+
+    Raises LibbpfUnavailable with an actionable message if none is usable.
+    """
     global _lib
     if _lib is not None:
         return _lib
-    last_err: OSError | None = None
-    for soname in _LIBBPF_SONAMES:
+    last_err: str | None = None
+    too_old_seen = False
+    for path in _candidate_libbpf_paths():
         try:
-            lib = ctypes.CDLL(soname, use_errno=True)
+            lib = ctypes.CDLL(path, use_errno=True)
         except OSError as e:
-            last_err = e
+            last_err = f"{path}: {e}"
+            continue
+        ver = _libbpf_version(lib)
+        if ver is None or ver[0] < _MIN_MAJOR:
+            # 0.x (or unversioned) — cannot parse ENUM64 kernel BTF.
+            too_old_seen = True
+            vtxt = f"{ver[0]}.{ver[1]}" if ver else "0.x"
+            last_err = f"{path}: libbpf {vtxt} is too old (need >= 1.0)"
+            log.debug("skipping %s: %s", path, last_err)
             continue
         _configure_prototypes(lib)
         _lib = lib
+        log.debug("using libbpf %d.%d from %s", ver[0], ver[1], path)
         return lib
+    if too_old_seen:
+        raise LibbpfUnavailable(
+            "the only libbpf found is older than 1.0, which cannot read a "
+            "modern kernel's BTF (BTF_KIND_ENUM64), so eBPF/CO-RE cannot work. "
+            "Install libbpf >= 1.0:\n"
+            "  Ubuntu 24.04+/Debian 12+: sudo apt-get install libbpf1\n"
+            "  Ubuntu 22.04: the stock libbpf0 is too old — install libbpf1 from\n"
+            "    jammy-backports, or run on a newer release.\n"
+            "  Fedora/RHEL: sudo dnf install libbpf\n"
+            "  Or point SHADOWAI_WATCH_LIBBPF at a libbpf.so.1 >= 1.0.\n"
+            f"  (last: {last_err})"
+        )
     raise LibbpfUnavailable(
         f"libbpf shared library not found (tried {', '.join(_LIBBPF_SONAMES)}). "
         f"Install it with: sudo apt-get install libbpf1  (or dnf install libbpf). "
@@ -123,11 +197,31 @@ def _configure_prototypes(lib: ctypes.CDLL) -> None:
     _silence_libbpf(lib)
 
 
+# libbpf's print callback is printf-style: int (*)(level, const char *fmt,
+# va_list ap). The message is NOT pre-formatted — fmt still contains %s/%d and
+# the arguments live in `ap`. We expand it with libc's vsnprintf; otherwise the
+# logs are useless "%s %d" templates that hide the real error.
 _PRINT_CALLBACK = ctypes.CFUNCTYPE(
     ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p
 )
 # Keep a reference so the callback isn't garbage-collected while libbpf holds it.
 _kept_print_cb: ctypes.CFUNCTYPE | None = None
+_libc: ctypes.CDLL | None = None
+
+
+def _get_libc() -> ctypes.CDLL | None:
+    global _libc
+    if _libc is None:
+        try:
+            _libc = ctypes.CDLL("libc.so.6", use_errno=True)
+            # int vsnprintf(char *str, size_t size, const char *fmt, va_list ap)
+            _libc.vsnprintf.restype = ctypes.c_int
+            _libc.vsnprintf.argtypes = [
+                ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_void_p
+            ]
+        except (OSError, AttributeError):
+            _libc = None
+    return _libc
 
 
 def _silence_libbpf(lib: ctypes.CDLL) -> None:
@@ -138,9 +232,19 @@ def _silence_libbpf(lib: ctypes.CDLL) -> None:
     except AttributeError:
         return
 
-    def _sink(level, msg, _ctx):
-        if msg:
-            log.debug("libbpf: %s", msg.decode("utf-8", "replace").rstrip())
+    def _sink(level, fmt, ap):
+        if not fmt:
+            return 0
+        libc = _get_libc()
+        if libc is not None and ap:
+            buf = ctypes.create_string_buffer(1024)
+            libc.vsnprintf(buf, len(buf), fmt, ap)
+            text = buf.value.decode("utf-8", "replace").rstrip()
+        else:
+            # No libc/va_list — fall back to the raw format string.
+            text = fmt.decode("utf-8", "replace").rstrip()
+        if text:
+            log.debug("libbpf: %s", text)
         return 0
 
     _kept_print_cb = _PRINT_CALLBACK(_sink)
