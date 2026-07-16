@@ -67,6 +67,28 @@ static __always_inline int emit(__u32 op, __s32 flags, const char *filename)
 //   renameat(olddfd, old, newdfd, new)     -> args[3]=newname
 //   mkdirat(dfd, pathname, mode)           -> args[1]=pathname
 
+// Track forked children in-kernel, exactly like execve.bpf.c. Without this, a
+// child that opens/writes a file the instant it is forked races the userspace
+// fork-callback round-trip that would otherwise add it to tracked_pids.
+// Self-populating the map in-kernel closes that window.
+SEC("tracepoint/sched/sched_process_fork")
+int handle_fork(struct trace_event_raw_sched_process_fork *ctx)
+{
+    // Key by the forking PROCESS (current TGID), not ctx->parent_pid: the
+    // latter is the forking THREAD's TID, which for a multithreaded process
+    // like Chrome (renderers are forked from a worker thread) is not the TGID
+    // this map is keyed by. Fall back to parent_pid for single-threaded procs.
+    __u32 parent_tgid = bpf_get_current_pid_tgid() >> 32;
+    __u32 parent_pid = (__u32)ctx->parent_pid;
+    if (!bpf_map_lookup_elem(&tracked_pids, &parent_tgid) &&
+        !bpf_map_lookup_elem(&tracked_pids, &parent_pid))
+        return 0;
+    __u32 child_pid = (__u32)ctx->child_pid;
+    __u8 one = 1;
+    bpf_map_update_elem(&tracked_pids, &child_pid, &one, BPF_ANY);
+    return 0;
+}
+
 SEC("tracepoint/syscalls/sys_enter_openat")
 int handle_openat(struct trace_event_raw_sys_enter *ctx)
 {

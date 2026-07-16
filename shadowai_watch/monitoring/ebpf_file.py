@@ -49,6 +49,7 @@ _PROGS = [
     "handle_renameat2",
     "handle_renameat",
     "handle_mkdirat",
+    "handle_fork",  # in-kernel fork tracking (closes the fork->file-access race)
 ]
 _MAP_TRACKED = "tracked_pids"
 _MAP_EVENTS = "events"

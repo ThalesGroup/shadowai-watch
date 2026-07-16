@@ -47,6 +47,16 @@ class ProcessTree:
         except (ProcessLookupError, PermissionError):
             return False
 
+    def snapshot_pids(self) -> set[int]:
+        """PIDs of the root and every descendant alive right now.
+
+        Read-only: builds the tree without advancing scan state, so a
+        subsequent scan() still reports these processes as newly-seen. Used to
+        enroll a pre-existing subtree into the eBPF probe maps at discovery
+        without suppressing its command_executed events.
+        """
+        return {pid for pid, _ in self._build_tree()}
+
     def scan(self) -> tuple[list[ProcessInfo], list[tuple[int, int]]]:
         """Scan for tree changes. Returns (new_processes, exited_identities)."""
         new_tree = self._build_tree()
@@ -89,15 +99,36 @@ class ProcessTree:
         return tree
 
     def _get_children(self, pid: int) -> list[int]:
-        children_path = f"/proc/{pid}/task/{pid}/children"
+        # Read the children list of EVERY thread, not just the main thread.
+        # A multithreaded process (e.g. Chrome) forks child processes from a
+        # worker thread, so those children appear under
+        # /proc/<pid>/task/<tid>/children — never under the main thread's list.
+        # Reading only task/<pid>/children silently misses the entire renderer
+        # subtree.
+        children: list[int] = []
+        seen: set[int] = set()
+        found_any_list = False
         try:
-            with open(children_path) as f:
-                content = f.read().strip()
-                if content:
-                    return [int(p) for p in content.split()]
-                return []
+            tids = os.listdir(f"/proc/{pid}/task")
         except _PROC_ERRORS:
+            tids = []
+        for tid in tids:
+            try:
+                with open(f"/proc/{pid}/task/{tid}/children") as f:
+                    content = f.read().strip()
+                found_any_list = True
+                for p in content.split():
+                    cp = int(p)
+                    if cp not in seen:
+                        seen.add(cp)
+                        children.append(cp)
+            except _PROC_ERRORS:
+                continue
+        # If the children file is unavailable (no CONFIG_PROC_CHILDREN), fall
+        # back to a full /proc ppid scan.
+        if not found_any_list:
             return self._find_children_by_ppid_scan(pid)
+        return children
 
     def _find_children_by_ppid_scan(self, parent_pid: int) -> list[int]:
         children = []

@@ -33,6 +33,7 @@ _PROGS = [
     "tcp_v4_connect_ret",
     "tcp_v6_connect_entry",
     "tcp_v6_connect_ret",
+    "handle_fork",  # in-kernel fork tracking (closes the fork->connect race)
 ]
 _MAP_TRACKED = "tracked_pids"
 _MAP_EVENTS = "events"

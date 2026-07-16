@@ -12,6 +12,7 @@ from shadowai_watch.discovery.dns_resolver import DnsResolver
 from shadowai_watch.discovery.vendors import VendorStore
 from shadowai_watch.discovery.local_loopback_scanner import LocalLoopbackScanner
 from shadowai_watch.discovery.proc_scanner import ProcNetScanner
+from shadowai_watch.discovery.sni_sniffer import SniSniffer
 from shadowai_watch.export.envelope import EnvelopeBuilder
 from shadowai_watch.export.file_worker import FileExportWorker
 from shadowai_watch.export.host_info import HostInfo
@@ -178,6 +179,12 @@ class MonitorOrchestrator:
             envelope_builder=self._envelope_builder,
         )
         self._agents: dict[tuple[int, int], AgentState] = {}
+        # pid -> owning agent root pid. Populated at every enrollment point
+        # (discovery backfill, exec, fork) so a tracked process can be
+        # attributed to its agent even after it has exited or reparented —
+        # /proc parent-chain walking fails for both, and Chrome's network
+        # processes are short-lived and reparent aggressively.
+        self._pid_root: dict[int, int] = {}
         self._stop = threading.Event()
         self._privileges = Privileges.detect()
         self._ebpf_execve: EbpfExecveProbe | None = None
@@ -190,7 +197,7 @@ class MonitorOrchestrator:
         if not probe.is_available():
             return False
         try:
-            probe.start(on_exec=self._on_ebpf_exec)
+            probe.start(on_exec=self._on_ebpf_exec, on_fork=self._on_ebpf_fork)
         except Exception as e:
             log.warning("eBPF execve probe failed to start: %s", e)
             return False
@@ -375,12 +382,22 @@ class MonitorOrchestrator:
         )
         state = AgentState(agent, self._config)
         self._agents[proc_info.identity] = state
-        if self._ebpf_execve is not None:
-            self._ebpf_execve.add_pid(proc_info.pid)
-        if self._ebpf_file is not None:
-            self._ebpf_file.add_pid(proc_info.pid)
-        if self._ebpf_connect is not None:
-            self._ebpf_connect.add_tracked_pid(proc_info.pid)
+        # Enroll the root AND every process already running under it. An agent
+        # is discovered only when it first talks to an LLM endpoint, which can
+        # be long after it spawned a subtree (e.g. a browser agent launches
+        # Chrome, which reads a page, before the agent makes its first API
+        # call). Those pre-existing descendants would otherwise never enter the
+        # probe PID maps — the eBPF fork hook only tracks forks that happen
+        # after their parent is already tracked — so their connections and file
+        # accesses (including exfil from an injected page) would go uncaptured.
+        for pid in self._existing_tree_pids(state):
+            self._pid_root[pid] = proc_info.pid
+            if self._ebpf_execve is not None:
+                self._ebpf_execve.add_pid(pid)
+            if self._ebpf_file is not None:
+                self._ebpf_file.add_pid(pid)
+            if self._ebpf_connect is not None:
+                self._ebpf_connect.add_tracked_pid(pid)
 
         event = AuditEvent(
             timestamp=AuditEvent.now(),
@@ -399,6 +416,24 @@ class MonitorOrchestrator:
         )
         self._event_log.write(event)
 
+        # Recover connections the subtree already had open before we identified
+        # it as an agent (see _backfill_established_connections). Emitted after
+        # the discovery event so the agent node exists first.
+        self._backfill_established_connections(state)
+
+    def _existing_tree_pids(self, state: AgentState) -> set[int]:
+        """Root PID plus every descendant already running at discovery time.
+
+        Read-only: does not advance the tree's scan state, so the polling
+        CommandMonitor still reports these pre-existing processes as commands.
+        """
+        pids = {state.agent.root.pid}
+        try:
+            pids.update(state.tree.snapshot_pids())
+        except Exception:
+            log.warning("initial subtree scan failed", exc_info=True)
+        return pids
+
     def _monitor_agents(self):
         for identity, state in list(self._agents.items()):
             agent_uid = state.agent.root.uid
@@ -412,21 +447,29 @@ class MonitorOrchestrator:
                 )
                 self._event_log.write(event)
 
-            # File monitoring
+            # File monitoring. inotify is the fallback writer only: when the
+            # eBPF file probe is active it already captures every write,
+            # anywhere, with process_pid (see _on_ebpf_file_event), so an
+            # inotify FILE_MODIFIED here would be an unattributable duplicate
+            # (no process_pid — the dashboard cannot attach it to a process
+            # node). Still drain the fd so its buffer doesn't overflow and
+            # read_events keeps auto-watching new directories; only emit when
+            # the eBPF file probe is not running.
             inotify_events = state.inotify.read_events()
-            for ie in inotify_events:
-                event = AuditEvent(
-                    timestamp=AuditEvent.now(),
-                    event_type=EventType.FILE_MODIFIED,
-                    agent_pid=state.agent.root.pid,
-                    agent_start_time=state.agent.root.start_time,
-                    data={
-                        "path": ie.path,
-                        "operation": ie.operation,
-                        "agent_uid": agent_uid,
-                    },
-                )
-                self._event_log.write(event)
+            if self._ebpf_file is None:
+                for ie in inotify_events:
+                    event = AuditEvent(
+                        timestamp=AuditEvent.now(),
+                        event_type=EventType.FILE_MODIFIED,
+                        agent_pid=state.agent.root.pid,
+                        agent_start_time=state.agent.root.start_time,
+                        data={
+                            "path": ie.path,
+                            "operation": ie.operation,
+                            "agent_uid": agent_uid,
+                        },
+                    )
+                    self._event_log.write(event)
 
             # Also watch cwds of new child processes
             for pid in state.tree.pids:
@@ -440,12 +483,46 @@ class MonitorOrchestrator:
                 state.agent.root.start_time,
                 state.tree.pids,
             )
-            for event in net_events:
-                event.data["agent_uid"] = agent_uid
-                event.data["process_tree_depth"] = self._tree_depth(
-                    state, event.data.get("process_pid")
-                )
-                self._event_log.write(event)
+            self._emit_network_events(state, net_events, agent_uid)
+
+    def _emit_network_events(self, state: AgentState, net_events: list, agent_uid: int):
+        """Enrich and write NetworkMonitor events (shared by polling + backfill)."""
+        for event in net_events:
+            # Prefer sniffed DNS/SNI or provider domain over the reverse-DNS
+            # PTR name the NetworkMonitor already baked into remote_hostname.
+            resolved = self._resolve_remote_domain(event.data["remote_ip"])
+            if resolved:
+                event.data["remote_hostname"] = resolved
+            event.data["agent_uid"] = agent_uid
+            event.data["process_tree_depth"] = self._tree_depth(
+                state, event.data.get("process_pid")
+            )
+            self._event_log.write(event)
+
+    def _backfill_established_connections(self, state: AgentState):
+        """Emit network_connection events for sockets the agent's subtree
+        already had open at discovery.
+
+        An agent is discovered only on its first LLM call, which browser agents
+        make *after* launching a browser and loading the initial page. That
+        page's connection (e.g. to an injected exfil host) opens before
+        discovery, so the connect probe — which only tracks post-discovery
+        connects — never sees it, and Chrome's keep-alive reuse means later
+        navigations to the same host open no new connect() to catch either.
+        Scanning /proc/net/tcp across the subtree at discovery recovers those
+        still-open sockets. The NetworkMonitor's own _seen set dedups these
+        against the polling scans that follow.
+        """
+        try:
+            net_events = state.network_monitor.scan(
+                state.agent.root.pid,
+                state.agent.root.start_time,
+                state.tree.snapshot_pids(),
+            )
+        except Exception:
+            log.warning("established-connection backfill failed", exc_info=True)
+            return
+        self._emit_network_events(state, net_events, state.agent.root.uid)
 
     def _on_ebpf_exec(self, proc_info: ProcessInfo, ppid: int):
         """Called from EbpfExecveProbe's thread on every exec in a tracked tree."""
@@ -457,7 +534,10 @@ class MonitorOrchestrator:
             if state is None:
                 return
             # New child of a tracked agent — propagate PID to the file/connect
-            # probes so their per-PID BPF hash stays in sync with the tree.
+            # probes so their per-PID BPF hash stays in sync with the tree, and
+            # cache its owning root so a later connect/file event resolves even
+            # after this pid exits.
+            self._pid_root[proc_info.pid] = root_pid
             if self._ebpf_file is not None:
                 self._ebpf_file.add_pid(proc_info.pid)
             if self._ebpf_connect is not None:
@@ -478,6 +558,25 @@ class MonitorOrchestrator:
                 },
             )
             self._event_log.write(event)
+
+    def _on_ebpf_fork(self, parent_pid: int, child_pid: int):
+        """Fires per fork/clone inside a tracked tree (execve probe).
+
+        The connect and file BPF programs now self-populate their maps on
+        fork in-kernel, so this userspace callback is a backstop. Its remaining
+        job is to extend the pid->root cache to the child, resolving via the
+        PARENT (already tracked/cached) rather than walking the child's /proc
+        entry — which may not exist yet, or ever, for a fork-and-exit worker.
+        """
+        with self._scanner_lock:
+            root_pid, _ = self._find_owning_agent(parent_pid)
+            if root_pid is None:
+                return
+            self._pid_root[child_pid] = root_pid
+            if self._ebpf_file is not None:
+                self._ebpf_file.add_pid(child_pid)
+            if self._ebpf_connect is not None:
+                self._ebpf_connect.add_tracked_pid(child_pid)
 
     def _on_ebpf_file_event(self, pid: int, path: str, operation: str, uid: int):
         """Fires per openat/unlinkat/renameat/mkdirat inside a tracked tree."""
@@ -508,6 +607,25 @@ class MonitorOrchestrator:
             )
             self._event_log.write(event)
 
+    def _resolve_remote_domain(self, ip: str) -> str | None:
+        """Best-known domain for a destination IP, or None if unknown.
+
+        Priority: actual observed DNS/SNI (highest fidelity) -> known-provider
+        forward-resolution map. Reverse-DNS PTR and the raw-IP fallback are
+        handled by the callers.
+        """
+        # 1. Sniffed DNS/SNI (actual observed domain)
+        for backend in self._scanners:
+            if isinstance(backend, SniSniffer):
+                name = backend.lookup_domain(ip)
+                if name:
+                    return name
+        # 2. Known-provider forward-resolution map
+        hit = self._dns.lookup(ip)
+        if hit:
+            return hit[1]
+        return None
+
     def _on_ebpf_tracked_connect(self, pid: int, remote_ip: str, remote_port: int):
         """Fires per outbound TCP connect from a tracked PID (any destination).
 
@@ -531,7 +649,7 @@ class MonitorOrchestrator:
                     "process_pid": pid,
                     "remote_ip": remote_ip,
                     "remote_port": remote_port,
-                    "remote_hostname": remote_ip,
+                    "remote_hostname": self._resolve_remote_domain(remote_ip) or remote_ip,
                     "state": "SYN_SENT",
                     "source": "ebpf",
                     "agent_uid": state.agent.root.uid,
@@ -541,13 +659,26 @@ class MonitorOrchestrator:
             self._event_log.write(event)
 
     def _find_owning_agent(self, pid: int) -> tuple[int | None, int]:
-        """Walk /proc parent chain up to a tracked agent root; return (root_pid, depth)."""
+        """Resolve pid -> (agent root pid, depth).
+
+        Consults the pid->root cache first: it is authoritative and, unlike a
+        /proc parent-chain walk, survives the pid exiting or reparenting (both
+        routine for Chrome's short-lived network processes). The /proc walk is
+        the fallback for pids the cache hasn't recorded yet, and any root it
+        finds is cached so a later event for the same pid resolves even after
+        the process is gone.
+        """
         tracked_roots = {ident[0] for ident in self._agents}
+        cached_root = self._pid_root.get(pid)
+        if cached_root is not None and cached_root in tracked_roots:
+            return cached_root, self._pid_depth(pid, cached_root)
+
         depth = 0
         current = pid
         visited: set[int] = set()
         while current and current not in visited and depth < 64:
             if current in tracked_roots:
+                self._pid_root[pid] = current
                 return current, depth
             visited.add(current)
             parent = read_ppid(current)
@@ -556,6 +687,24 @@ class MonitorOrchestrator:
             current = parent
             depth += 1
         return None, 0
+
+    def _pid_depth(self, pid: int, root_pid: int) -> int:
+        """Best-effort tree depth from pid up to root via /proc; 0 if unknown.
+
+        Depth is advisory metadata, so an unwalkable (exited) pid degrades to 0
+        rather than dropping the event.
+        """
+        depth = 0
+        current = pid
+        visited: set[int] = set()
+        while current and current != root_pid and current not in visited and depth < 64:
+            visited.add(current)
+            parent = read_ppid(current)
+            if parent is None or parent == current:
+                return 0
+            current = parent
+            depth += 1
+        return depth if current == root_pid else 0
 
     def _find_agent_state(self, root_pid: int) -> AgentState | None:
         for (pid, _), state in self._agents.items():
@@ -599,12 +748,18 @@ class MonitorOrchestrator:
 
         for identity in to_remove:
             state = self._agents.pop(identity)
+            root_pid = state.agent.root.pid
             if self._ebpf_execve is not None:
-                self._ebpf_execve.remove_pid(state.agent.root.pid)
+                self._ebpf_execve.remove_pid(root_pid)
             if self._ebpf_file is not None:
-                self._ebpf_file.remove_pid(state.agent.root.pid)
+                self._ebpf_file.remove_pid(root_pid)
             if self._ebpf_connect is not None:
-                self._ebpf_connect.remove_tracked_pid(state.agent.root.pid)
+                self._ebpf_connect.remove_tracked_pid(root_pid)
+            # Drop this agent's pid->root cache entries so the map doesn't grow
+            # without bound across many short-lived agents.
+            self._pid_root = {
+                p: r for p, r in self._pid_root.items() if r != root_pid
+            }
             duration = time.time() - state.agent.discovered_at
             event = AuditEvent(
                 timestamp=AuditEvent.now(),
