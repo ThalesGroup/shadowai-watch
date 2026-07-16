@@ -216,9 +216,17 @@ class SniSniffer(DiscoveryBackend):
                 k: v for k, v in self._observed_dns.items() if v[1] > cutoff
             }
 
-    def _lookup_dns_cache(self, ip: str) -> str | None:
+    def lookup_domain(self, ip: str) -> str | None:
+        """Return the domain observed (via DNS response or SNI) for a dest IP.
+
+        Populated for any observed answer/SNI, not just known vendors, so it is
+        usable as a general IP->domain enrichment source for network events.
+        """
         entry = self._observed_dns.get(ip)
         return entry[0] if entry else None
+
+    def _lookup_dns_cache(self, ip: str) -> str | None:
+        return self.lookup_domain(ip)
 
     def _on_tls_connect(self, src_ip: str, src_port: int, dst_ip: str, sni: str) -> None:
         if self._vendors.is_ignored(sni):

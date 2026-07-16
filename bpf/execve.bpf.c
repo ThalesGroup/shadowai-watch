@@ -65,8 +65,16 @@ int handle_exec(struct trace_event_raw_sched_process_exec *ctx)
 SEC("tracepoint/sched/sched_process_fork")
 int handle_fork(struct trace_event_raw_sched_process_fork *ctx)
 {
+    // The tracepoint runs in the forking thread's context. ctx->parent_pid is
+    // that thread's TID, which for a multithreaded process (e.g. Chrome, which
+    // spawns child processes from a worker thread, not the main thread) is NOT
+    // the process TGID our map is keyed by — so looking it up misses. Use the
+    // current task's TGID instead, which is the forking PROCESS. Also try the
+    // raw parent_pid as a fallback for the single-threaded case.
+    __u32 parent_tgid = bpf_get_current_pid_tgid() >> 32;
     __u32 parent_pid = (__u32)ctx->parent_pid;
-    if (!bpf_map_lookup_elem(&tracked_pids, &parent_pid))
+    if (!bpf_map_lookup_elem(&tracked_pids, &parent_tgid) &&
+        !bpf_map_lookup_elem(&tracked_pids, &parent_pid))
         return 0;
 
     __u32 child_pid = (__u32)ctx->child_pid;

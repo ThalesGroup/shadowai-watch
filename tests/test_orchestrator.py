@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from shadowai_watch.config import ShadowAIWatchConfig, ExportConfig
+from shadowai_watch.discovery.sni_sniffer import SniSniffer
 from shadowai_watch.discovery.vendors import KnownVendor
 from shadowai_watch.models import EventType, ProcessInfo, TrackedAgent
 from shadowai_watch.monitoring.orchestrator import AgentState, MonitorOrchestrator
@@ -77,6 +78,36 @@ class TestPureLogic:
     def test_vendors_property_returns_store(self, tmp_path, isolated_home):
         orch = _bare_orchestrator(tmp_path)
         assert orch.vendors is orch._vendors
+
+    def test_resolve_remote_domain_prefers_sniffed_over_provider(
+        self, tmp_path, isolated_home
+    ):
+        orch = _bare_orchestrator(tmp_path)
+        # Provider map knows the IP as one domain...
+        orch._dns._ip_to_provider["1.2.3.4"] = ("openai", "api.openai.com")
+
+        # ...but a sniffer observed a more specific real domain for it.
+        sniffer = SniSniffer(orch.vendors)
+        sniffer._observed_dns["1.2.3.4"] = ("sniffed.example.com", 0.0)
+        orch.add_scanner(sniffer)
+
+        assert orch._resolve_remote_domain("1.2.3.4") == "sniffed.example.com"
+
+    def test_resolve_remote_domain_falls_back_to_provider(
+        self, tmp_path, isolated_home
+    ):
+        orch = _bare_orchestrator(tmp_path)
+        orch._dns._ip_to_provider["1.2.3.4"] = ("openai", "api.openai.com")
+        # Sniffer present but has not observed this IP.
+        sniffer = SniSniffer(orch.vendors)
+        orch.add_scanner(sniffer)
+        assert orch._resolve_remote_domain("1.2.3.4") == "api.openai.com"
+
+    def test_resolve_remote_domain_unknown_returns_none(
+        self, tmp_path, isolated_home
+    ):
+        orch = _bare_orchestrator(tmp_path)
+        assert orch._resolve_remote_domain("9.9.9.9") is None
 
     def test_tree_depth_none_child_returns_zero(self, tmp_path, isolated_home):
         info = read_process_info(os.getpid())
@@ -274,6 +305,325 @@ class TestGracePeriod:
         orch._check_agent_exits()
         assert state.grace_deadline is None
         state.teardown()
+
+
+class TestInotifySuppression:
+    """When the eBPF file probe is active, inotify FILE_MODIFIED events are
+    redundant (eBPF captures every write with process_pid) and would be
+    unattributable duplicates, so they must not be emitted. When it is
+    inactive, inotify remains the fallback writer."""
+
+    def _stub_agent(self, orch, tmp_path):
+        """Register an AgentState for this process and stub the other monitors
+        so _monitor_agents only exercises the inotify branch."""
+        info = read_process_info(os.getpid())
+        assert info is not None
+        agent = TrackedAgent(root=info, provider="t", domain="d")
+        state = AgentState(agent, _bare_config(tmp_path))
+        state.command_monitor.scan = lambda: ([], [])
+        state.network_monitor.scan = lambda *a, **k: []
+        orch._agents[info.identity] = state
+        return state
+
+    def _fake_inotify(self, state):
+        from shadowai_watch.monitoring.inotify_watcher import InotifyEvent
+
+        calls = {"n": 0}
+
+        def read_events():
+            calls["n"] += 1
+            return [
+                InotifyEvent(
+                    wd=1,
+                    mask=0x2,
+                    cookie=0,
+                    name="out.txt",
+                    path="/tmp/out.txt",
+                    operation="modify",
+                )
+            ]
+
+        state.inotify.read_events = read_events
+        return calls
+
+    def _file_modified_lines(self, orch):
+        with open(orch._event_log._log_file) as f:
+            lines = [json.loads(l) for l in f if l.strip()]
+        return [
+            l for l in lines
+            if l["event"]["event_type"] == EventType.FILE_MODIFIED.value
+        ]
+
+    def test_suppressed_when_ebpf_file_active(self, tmp_path, isolated_home):
+        orch = _bare_orchestrator(tmp_path)
+        orch._event_log.open()
+        state = self._stub_agent(orch, tmp_path)
+        calls = self._fake_inotify(state)
+        orch._ebpf_file = object()  # sentinel: only `is not None` is checked
+        try:
+            orch._monitor_agents()
+            orch._event_log.close()
+            # fd was still drained, but no event emitted.
+            assert calls["n"] == 1
+            assert self._file_modified_lines(orch) == []
+        finally:
+            state.teardown()
+
+    def test_emitted_when_ebpf_file_inactive(self, tmp_path, isolated_home):
+        orch = _bare_orchestrator(tmp_path)
+        orch._event_log.open()
+        state = self._stub_agent(orch, tmp_path)
+        self._fake_inotify(state)
+        assert orch._ebpf_file is None
+        try:
+            orch._monitor_agents()
+            orch._event_log.close()
+            fm = self._file_modified_lines(orch)
+            assert len(fm) == 1
+            ev = fm[0]["event"]
+            assert ev["path"] == "/tmp/out.txt"
+            assert ev["operation"] == "modify"
+            assert "process_pid" not in ev  # inotify fallback has no PID
+        finally:
+            state.teardown()
+
+
+class _RecordingProbe:
+    """Fake connect/file probe that records add_pid/add_tracked_pid calls."""
+
+    def __init__(self):
+        self.added: list[int] = []
+
+    def add_pid(self, pid: int):
+        self.added.append(pid)
+
+    def add_tracked_pid(self, pid: int):
+        self.added.append(pid)
+
+
+class TestForkPropagation:
+    """A forked child that never calls execve (e.g. a Chrome renderer /
+    network-service process) must still be propagated into the connect and
+    file probe PID maps, or its connections and file accesses go uncaptured.
+    Regression for exfil connections made by browser renderer subprocesses
+    being invisible in the audit log."""
+
+    def _register_self_as_agent(self, orch, tmp_path):
+        info = read_process_info(os.getpid())
+        assert info is not None
+        agent = TrackedAgent(root=info, provider="t", domain="d")
+        state = AgentState(agent, _bare_config(tmp_path))
+        orch._agents[info.identity] = state
+        return state
+
+    def test_fork_propagates_child_to_connect_and_file_probes(
+        self, tmp_path, isolated_home
+    ):
+        orch = _bare_orchestrator(tmp_path)
+        state = self._register_self_as_agent(orch, tmp_path)
+        connect_probe = _RecordingProbe()
+        file_probe = _RecordingProbe()
+        orch._ebpf_connect = connect_probe
+        orch._ebpf_file = file_probe
+        # A real child of this process, so _find_owning_agent walks /proc up to
+        # os.getpid() (the registered agent root) without needing a real fork
+        # event from the kernel.
+        child = subprocess.Popen(["sleep", "5"])
+        try:
+            orch._on_ebpf_fork(os.getpid(), child.pid)
+            assert child.pid in connect_probe.added
+            assert child.pid in file_probe.added
+        finally:
+            child.terminate()
+            child.wait()
+            state.teardown()
+
+    def test_discovery_backfills_existing_subtree(self, tmp_path, isolated_home):
+        # An agent is discovered only when it first talks to an LLM, which may
+        # be long after it spawned a subtree. Those pre-existing children must
+        # be enrolled into the probe maps at discovery, not just the root.
+        orch = _bare_orchestrator(tmp_path)
+        connect_probe = _RecordingProbe()
+        file_probe = _RecordingProbe()
+        execve_probe = _RecordingProbe()
+        orch._ebpf_connect = connect_probe
+        orch._ebpf_file = file_probe
+        orch._ebpf_execve = execve_probe
+        # A real child of this process that exists BEFORE discovery fires.
+        child = subprocess.Popen(["sleep", "5"])
+        info = read_process_info(os.getpid())
+        assert info is not None
+        try:
+            orch._event_log.open()
+            orch._on_agent_found(info, "t", "test.example.com")
+            orch._event_log.close()
+            # Root and the pre-existing child both enrolled in every probe.
+            for probe in (connect_probe, file_probe, execve_probe):
+                assert info.pid in probe.added
+                assert child.pid in probe.added
+        finally:
+            child.terminate()
+            child.wait()
+            for state in orch._agents.values():
+                state.teardown()
+
+    def test_discovery_backfill_preserves_command_events(
+        self, tmp_path, isolated_home
+    ):
+        # Enrolling the existing subtree must be read-only w.r.t. the tree's
+        # scan state, so the polling CommandMonitor still reports those
+        # pre-existing descendants as command_executed on its first scan.
+        orch = _bare_orchestrator(tmp_path)
+        orch._ebpf_connect = _RecordingProbe()
+        child = subprocess.Popen(["sleep", "5"])
+        info = read_process_info(os.getpid())
+        assert info is not None
+        try:
+            orch._event_log.open()
+            orch._on_agent_found(info, "t", "test.example.com")
+            state = orch._agents[info.identity]
+            # Stub out the other monitors so only command scanning runs.
+            state.inotify.read_events = lambda: []
+            state.network_monitor.scan = lambda *a, **k: []
+            orch._monitor_agents()
+            orch._event_log.close()
+            with open(orch._event_log._log_file) as f:
+                lines = [json.loads(l) for l in f if l.strip()]
+            cmd_pids = {
+                l["event"].get("process_pid")
+                for l in lines
+                if l["event"]["event_type"] == EventType.COMMAND_EXECUTED.value
+            }
+            assert child.pid in cmd_pids
+        finally:
+            child.terminate()
+            child.wait()
+            for state in orch._agents.values():
+                state.teardown()
+
+    def test_connect_attributed_after_pid_exits(self, tmp_path, isolated_home):
+        # A short-lived process (e.g. a Chrome network process) can connect and
+        # exit before the userspace ringbuf callback runs. Walking /proc then
+        # fails, but the pid->root cache (populated at fork/exec/backfill) must
+        # still attribute the connection to its agent.
+        orch = _bare_orchestrator(tmp_path)
+        info = read_process_info(os.getpid())
+        assert info is not None
+        agent = TrackedAgent(root=info, provider="t", domain="d")
+        state = AgentState(agent, _bare_config(tmp_path))
+        orch._agents[info.identity] = state
+        # A pid that does not exist in /proc (already "exited"), known only via
+        # the cache as owned by our agent root.
+        dead_pid = 999_999_999
+        orch._pid_root[dead_pid] = info.pid
+        try:
+            orch._event_log.open()
+            orch._on_ebpf_tracked_connect(dead_pid, "172.66.147.243", 80)
+            orch._event_log.close()
+            with open(orch._event_log._log_file) as f:
+                lines = [json.loads(l) for l in f if l.strip()]
+            nets = [
+                l for l in lines
+                if l["event"]["event_type"] == EventType.NETWORK_CONNECTION.value
+            ]
+            assert len(nets) == 1
+            ev = nets[0]["event"]
+            assert ev["process_pid"] == dead_pid
+            assert ev["remote_ip"] == "172.66.147.243"
+            assert ev["remote_port"] == 80
+            assert ev["agent_pid"] == info.pid
+        finally:
+            state.teardown()
+
+    def test_agent_exit_clears_pid_root_cache(self, tmp_path, isolated_home):
+        orch = _bare_orchestrator(tmp_path)
+        info = read_process_info(os.getpid())
+        assert info is not None
+        agent = TrackedAgent(root=info, provider="t", domain="d")
+        state = AgentState(agent, _bare_config(tmp_path))
+        state.tree.is_root_alive = lambda: False  # force exit path
+        orch._agents[info.identity] = state
+        orch._pid_root[info.pid] = info.pid
+        orch._pid_root[555_000] = info.pid  # a descendant
+        orch._pid_root[555_001] = 424242    # unrelated agent — must survive
+        try:
+            orch._event_log.open()
+            orch._check_agent_exits()  # arms grace deadline
+            state.grace_deadline = 0    # force expiry
+            orch._check_agent_exits()   # evicts the agent
+            orch._event_log.close()
+            assert info.pid not in orch._pid_root
+            assert 555_000 not in orch._pid_root
+            assert orch._pid_root.get(555_001) == 424242
+        finally:
+            state.teardown()
+
+    def test_fork_ignores_child_outside_tracked_tree(self, tmp_path, isolated_home):
+        orch = _bare_orchestrator(tmp_path)
+        # No agent registered — the child's parent chain reaches no tracked root.
+        connect_probe = _RecordingProbe()
+        file_probe = _RecordingProbe()
+        orch._ebpf_connect = connect_probe
+        orch._ebpf_file = file_probe
+        child = subprocess.Popen(["sleep", "5"])
+        try:
+            orch._on_ebpf_fork(os.getpid(), child.pid)
+            assert connect_probe.added == []
+            assert file_probe.added == []
+        finally:
+            child.terminate()
+            child.wait()
+
+
+class TestEstablishedConnectionBackfill:
+    """A browser agent opens its first page connection before its first LLM
+    call (which is what triggers discovery), so that connection predates
+    tracking. Discovery must scan /proc/net/tcp across the subtree and emit a
+    network_connection for sockets that are already open."""
+
+    def _net_events(self, orch):
+        with open(orch._event_log._log_file) as f:
+            lines = [json.loads(l) for l in f if l.strip()]
+        return [
+            l["event"] for l in lines
+            if l["event"]["event_type"] == EventType.NETWORK_CONNECTION.value
+        ]
+
+    def test_backfills_socket_open_before_discovery(self, tmp_path, isolated_home):
+        import socket
+
+        # A listener + an established client socket owned by THIS process,
+        # opened before _on_agent_found runs.
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        lport = listener.getsockname()[1]
+        client = socket.create_connection(("127.0.0.1", lport))
+        server_conn, _ = listener.accept()
+
+        orch = _bare_orchestrator(tmp_path)
+        info = read_process_info(os.getpid())
+        assert info is not None
+        try:
+            orch._event_log.open()
+            orch._on_agent_found(info, "t", "test.example.com")
+            orch._event_log.close()
+            nets = self._net_events(orch)
+            # The established socket to our listener must be among the emitted
+            # connections, attributed to this process.
+            hit = [
+                e for e in nets
+                if e.get("remote_port") == lport
+                and e.get("process_pid") == info.pid
+            ]
+            assert hit, f"backfill missed the pre-discovery connection; got {nets}"
+            assert hit[0]["state"] == "ESTABLISHED"
+        finally:
+            for state in orch._agents.values():
+                state.teardown()
+            client.close()
+            server_conn.close()
+            listener.close()
 
 
 class TestAgentState:

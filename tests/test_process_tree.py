@@ -53,3 +53,38 @@ class TestProcessTree:
         assert info is not None
         tree = ProcessTree(info)
         assert tree.is_root_alive()
+
+    def test_detect_child_forked_from_worker_thread(self):
+        # Chrome forks its renderer/network processes from a worker THREAD, so
+        # the children appear under /proc/<pid>/task/<tid>/children, never under
+        # the main thread's list. Reading only the main thread's children misses
+        # the entire subtree. Reproduce: a helper process that spawns a
+        # grandchild from a non-main thread; the grandchild must be discovered.
+        helper_src = (
+            "import subprocess, threading, time, sys\n"
+            "def worker():\n"
+            "    p = subprocess.Popen(['sleep','10'])\n"
+            "    sys.stdout.write(str(p.pid)+'\\n'); sys.stdout.flush()\n"
+            "    time.sleep(10)\n"
+            "t = threading.Thread(target=worker); t.start()\n"
+            "time.sleep(10)\n"
+        )
+        helper = subprocess.Popen(
+            ["python3", "-c", helper_src], stdout=subprocess.PIPE, text=True
+        )
+        try:
+            grandchild_pid = int(helper.stdout.readline().strip())
+            time.sleep(0.3)
+            info = read_process_info(helper.pid)
+            assert info is not None
+            tree = ProcessTree(info)
+            pids = tree.snapshot_pids()
+            # Both the helper and the thread-spawned grandchild must be found.
+            assert helper.pid in pids
+            assert grandchild_pid in pids, (
+                f"grandchild {grandchild_pid} forked from a worker thread was "
+                f"missed; snapshot={sorted(pids)}"
+            )
+        finally:
+            helper.terminate()
+            helper.wait()

@@ -184,17 +184,21 @@ A child process spawned under the tracked agent.
 ### 5.3 `file_modified`
 
 Filesystem write, create, delete, or rename by any process in the tracked
-agent tree. Emitted by inotify (for paths inside the watched CWD subtree)
-and by the eBPF `openat`/`unlinkat`/`renameat`/`mkdirat` probe (for any
-path the tracked PIDs touch, including outside the CWD subtree).
+agent tree. Emitted by the eBPF `openat`/`unlinkat`/`renameat`/`mkdirat` probe
+(for any path the tracked PIDs touch, including outside the CWD subtree) when
+that probe is running, or otherwise by inotify (for paths inside the watched
+CWD subtree). When the eBPF file probe is active it is the sole source of
+`file_modified` — the redundant inotify copy is suppressed — so every
+`file_modified` carries `process_pid`. Only polling-only runs (no eBPF file
+probe) emit inotify-sourced `file_modified` without a `process_pid`.
 
 | Field | Type | Description |
 |---|---|---|
 | `path` | string | Absolute path of the affected file. |
 | `operation` | string | One of `create`, `modify`, `close_write`, `moved_from`, `moved_to`, `delete`, `open_write`, `unlink`, `rename`, `mkdir`. Legacy: `CREATE`, `OPEN`, `MODIFY`, `CLOSE`, `DELETE` from older builds. |
-| `process_pid` | integer | PID that performed the operation (eBPF path only; absent for inotify). |
+| `process_pid` | integer | PID that performed the operation. Present on all eBPF-sourced events; absent only on inotify-sourced events (polling-only runs). Attribute by this field's presence, not by event type. |
 | `agent_uid` | integer | Owner UID. |
-| `process_tree_depth` | integer | Depth from the agent root (eBPF path only). |
+| `process_tree_depth` | integer | Depth from the agent root (eBPF path only; absent for inotify). |
 
 ### 5.3a `file_accessed`
 
