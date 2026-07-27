@@ -250,4 +250,4 @@ If you are interested in contributing to the shadowai-watch project, start by re
 
 ## License
 
-Licensed under the Apache License, Version 2.0. See [LICENSE](/LICENSE) for details.
+This package is distributed under the Apache 2.0 license. All dependencies have their own license. Portions of code have been generated using an AI Assistant.
