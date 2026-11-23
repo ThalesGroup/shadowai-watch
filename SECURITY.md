@@ -1,9 +1,5 @@
 # Security Policy
 
-<!-- Owner sign-off pending (FIX_PLAN 2026-11-18 #11): the reporting channel
-     (open question Q8: Thales PSIRT + GitHub private vulnerability reporting
-     vs. a team alias vs. the current address) and the response times below. -->
-
 `shadowai-watch` is a host monitoring tool that often runs as root, so we take
 reports about it seriously. Thank you for helping keep its users safe.
 
@@ -31,7 +27,7 @@ Email **oss@thalesgroup.com** with:
 You can expect:
 
 - an acknowledgement within **5 business days**;
-- an initial assessment (accepted or declined, with reasons) within **10 business days**;
+- triage, with an initial assessment (accepted or declined, with reasons), within **10 business days**;
 - a status update at least every **2 weeks** until the issue is resolved.
 
 ## Disclosure policy

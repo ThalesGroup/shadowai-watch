@@ -1,8 +1,5 @@
 # Contributing to shadowai-watch
 
-<!-- Owner sign-off pending (FIX_PLAN 2026-11-18 #11): the sign-off policy
-     (DCO below vs. a Thales CLA) and the review rules. -->
-
 Thanks for your interest. Bug reports, fixes, new vendor entries and
 documentation improvements are all welcome.
 
@@ -35,10 +32,27 @@ green CI run are required to merge.
 
 ### Sign-off (Developer Certificate of Origin)
 
-By contributing you certify the [Developer Certificate of Origin](https://developercertificate.org/):
-you wrote the change, or otherwise have the right to submit it under the
-project's license. Add a `Signed-off-by` line to each commit with
-`git commit -s`.
+Every commit in a pull request must carry a `Signed-off-by` line. By adding
+it you certify the [Developer Certificate of Origin](https://developercertificate.org/)
+(DCO 1.1): you wrote the change, or otherwise have the right to submit it
+under the project's license, and you understand that the contribution and
+your sign-off are public and kept indefinitely. There is no separate CLA.
+
+The line must use your real name and an email address you can be reached at,
+matching the commit author:
+
+```
+Signed-off-by: Jane Doe <jane.doe@example.com>
+```
+
+- Sign as you commit: `git commit -s` (or `git commit --signoff`).
+- Forgot on the last commit: `git commit --amend --no-edit -s`.
+- Forgot on several commits of your branch: `git rebase --signoff main`,
+  then force-push your own branch (never `main`).
+- Check before you push: `git log --format='%h %s%n  %(trailers:key=Signed-off-by)' main..`
+
+Pull requests with unsigned commits are not merged until every commit is
+signed off.
 
 ### License
 
