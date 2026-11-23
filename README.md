@@ -222,6 +222,7 @@ CLI flags always override environment variables. The API key can also come from 
 ### Security & privacy
 
 - **Audit log lives on the same machine as the agent.** If the machine is compromised, an attacker with root can rewrite it. Run unprivileged, the agent's own user can too. For durable evidence, ship events to a remote dashboard.
+- **Dashboard transport defaults to plain HTTP.** `--dashboard-host HOST:PORT` builds an `http://` URL, and sending an API key over plain `http://` to a non-loopback host is only warned about, not refused (`--insecure-http` silences the warning). Events and the key then cross the network unencrypted. Use an `https://` endpoint (`--dashboard-url` / `--export-url`), and pass the key with `--api-key-file` or `SHADOWAI_WATCH_EXPORT_API_KEY` rather than on the command line. Refusing cleartext tokens by default is planned (see [TODO.md](TODO.md)).
 - **No telemetry.** `shadowai-watch` never phones home. The only network egress is to endpoints you explicitly configure.
 - **Payloads are metadata, not content.** File changes are logged by path, not content. Network events are logged by peer/host/port, not by payload. `shadowai-watch` does not intercept, decrypt, or exfiltrate LLM prompts, completions, or agent-side secrets.
 - **Least-privilege by default.** Runs unprivileged out of the box as a visibility tool; root (eBPF) adds kernel-level capture and tamper-evidence for operators who need it.
