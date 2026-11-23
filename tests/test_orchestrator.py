@@ -822,3 +822,119 @@ class TestAgentTableThreadSafety:
         # Rate-limited: one traceback, not one per iteration.
         failures = [r for r in caplog.records if "_monitor_agents" in r.getMessage()]
         assert len(failures) == 1
+
+
+# --- B4: pruning exited pids ------------------------------------------------
+
+
+class _MapProbe:
+    """Fake execve/file/connect probe recording map adds and removes."""
+
+    def __init__(self):
+        self.pids: set[int] = set()
+        self.removed: list[int] = []
+
+    def add_pid(self, pid):
+        self.pids.add(pid)
+
+    add_tracked_pid = add_pid
+
+    def remove_pid(self, pid):
+        self.pids.discard(pid)
+        self.removed.append(pid)
+
+    remove_tracked_pid = remove_pid
+
+
+class TestExitedPidPruning:
+    def _orch(self, tmp_path, monkeypatch):
+        orch = _bare_orchestrator(tmp_path)
+        orch._event_log.open()
+        self.probes = [_MapProbe(), _MapProbe(), _MapProbe()]
+        orch._ebpf_execve, orch._ebpf_file, orch._ebpf_connect = self.probes
+        # Agent root 500 with child 501 (via fork callback).
+        orch._on_agent_found(_proc(500), "p", "api.example.com")
+        orch._on_ebpf_fork(500, 501)
+        orch._on_ebpf_fork(500, 502)
+        assert {500, 501, 502} <= set(orch._pid_root)
+        monkeypatch.setattr(orch_mod.os.path, "isdir", lambda p: False)  # no sweep
+        return orch
+
+    def test_exit_event_prunes_after_linger(self, tmp_path, isolated_home,
+                                            fake_runtime, monkeypatch):
+        orch = self._orch(tmp_path, monkeypatch)
+        orch._on_ebpf_exit(501)
+        t_exit = orch._pid_exited[501]
+        orch._prune_exited_pids(now=t_exit + 1)
+        assert 501 in orch._pid_root  # still attributable for late events
+        orch._prune_exited_pids(now=t_exit + orch_mod._PID_EXIT_LINGER + 1)
+        assert 501 not in orch._pid_root
+        assert all(501 in p.removed for p in self.probes)
+        assert 502 in orch._pid_root and 500 in orch._pid_root
+        orch._event_log.close()
+
+    def test_refork_of_same_pid_cancels_prune(self, tmp_path, isolated_home,
+                                              fake_runtime, monkeypatch):
+        orch = self._orch(tmp_path, monkeypatch)
+        orch._on_ebpf_exit(501)
+        t_exit = orch._pid_exited[501]
+        orch._on_ebpf_fork(500, 501)  # pid reused inside the tracked tree
+        orch._prune_exited_pids(now=t_exit + orch_mod._PID_EXIT_LINGER + 1)
+        assert 501 in orch._pid_root
+        orch._event_log.close()
+
+    def test_root_never_pruned_here(self, tmp_path, isolated_home,
+                                    fake_runtime, monkeypatch):
+        orch = self._orch(tmp_path, monkeypatch)
+        orch._on_ebpf_exit(500)
+        t_exit = orch._pid_exited[500]
+        orch._prune_exited_pids(now=t_exit + orch_mod._PID_EXIT_LINGER + 1)
+        assert 500 in orch._pid_root  # _check_agent_exits owns the root
+        assert all(500 not in p.removed for p in self.probes)
+        orch._event_log.close()
+
+    def test_proc_sweep_finds_exits_without_exit_events(
+            self, tmp_path, isolated_home, fake_runtime, monkeypatch):
+        """Objects built before handle_exit emit no exit events; the /proc
+        sweep still bounds the cache and maps."""
+        orch = self._orch(tmp_path, monkeypatch)
+        monkeypatch.setattr(orch_mod.os.path, "isdir", lambda p: True)
+        monkeypatch.setattr(orch_mod, "_pid_alive", lambda pid: pid != 502)
+        orch._prune_exited_pids(now=1000.0)
+        assert 502 in orch._pid_exited and 501 not in orch._pid_exited
+        orch._prune_exited_pids(now=1000.0 + orch_mod._PID_EXIT_LINGER)
+        assert 502 not in orch._pid_root
+        assert all(502 in p.removed for p in self.probes)
+        orch._event_log.close()
+
+    def test_agent_exit_clears_descendants_from_probe_maps(
+            self, tmp_path, isolated_home, fake_runtime, monkeypatch):
+        orch = self._orch(tmp_path, monkeypatch)
+        orch._config.grace_period = 0.0
+        state = next(iter(orch._agents.values()))
+        state.tree.alive = False
+        orch._check_agent_exits()
+        orch._check_agent_exits()
+        assert orch._agents == {}
+        assert orch._pid_root == {}
+        for p in self.probes:
+            assert {500, 501, 502} <= set(p.removed)
+            assert not (p.pids & {500, 501, 502})
+        orch._event_log.close()
+
+    def test_bounded_under_churn(self, tmp_path, isolated_home, fake_runtime,
+                                 monkeypatch):
+        """Many short-lived children: the cache stays bounded."""
+        orch = self._orch(tmp_path, monkeypatch)
+        now = 0.0
+        for i in range(20_000):
+            child = 10_000 + i
+            orch._on_ebpf_fork(500, child)
+            orch._on_ebpf_exit(child)
+            orch._pid_exited[child] = now
+            if i % 100 == 0:
+                orch._prune_exited_pids(now=now)
+            now += 0.01
+        orch._prune_exited_pids(now=now + orch_mod._PID_EXIT_LINGER)
+        assert len(orch._pid_root) <= 3
+        orch._event_log.close()

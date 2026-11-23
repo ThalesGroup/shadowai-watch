@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import queue
 import signal
 import threading
@@ -45,6 +46,18 @@ from shadowai_watch.util.proc_helpers import read_ppid
 from shadowai_watch.util.privileges import Privileges
 
 log = logging.getLogger(__name__)
+
+# B4: a tracked non-root pid that has exited is kept in _pid_root this long
+# (late connect/file events from other probes' ring buffers may still need
+# it), then pruned from the cache and the probes' PID maps.
+_PID_EXIT_LINGER = 30.0
+# How often to look for exited pids in /proc (covers objects without
+# handle_exit and pids whose exit event was lost).
+_PID_SWEEP_INTERVAL = 10.0
+
+
+def _pid_alive(pid: int) -> bool:
+    return os.path.exists(f"/proc/{pid}")
 
 
 def _derive_heartbeat_url(endpoint_url: str) -> str | None:
@@ -208,6 +221,9 @@ class MonitorOrchestrator:
         # /proc parent-chain walking fails for both, and Chrome's network
         # processes are short-lived and reparent aggressively.
         self._pid_root: dict[int, int] = {}
+        # pid -> monotonic time its exit was first noticed (B4 pruning).
+        self._pid_exited: dict[int, float] = {}
+        self._next_pid_sweep = 0.0
         self._stop = threading.Event()
         self._privileges = Privileges.detect()
         self._ebpf_execve: EbpfExecveProbe | None = None
@@ -220,7 +236,11 @@ class MonitorOrchestrator:
         if not probe.is_available():
             return False
         try:
-            probe.start(on_exec=self._on_ebpf_exec, on_fork=self._on_ebpf_fork)
+            probe.start(
+                on_exec=self._on_ebpf_exec,
+                on_fork=self._on_ebpf_fork,
+                on_exit=self._on_ebpf_exit,
+            )
         except Exception as e:
             log.warning("eBPF execve probe failed to start: %s", e)
             return False
@@ -371,6 +391,7 @@ class MonitorOrchestrator:
             self._discovery_scan,
             self._monitor_agents,
             self._check_agent_exits,
+            self._prune_exited_pids,
         )
         while not self._stop.is_set():
             t0 = time.monotonic()
@@ -480,6 +501,7 @@ class MonitorOrchestrator:
         # accesses (including exfil from an injected page) would go uncaptured.
         for pid in tree_pids:
             self._pid_root[pid] = proc_info.pid
+            self._pid_exited.pop(pid, None)
             if self._ebpf_execve is not None:
                 self._ebpf_execve.add_pid(pid)
             if self._ebpf_file is not None:
@@ -621,6 +643,7 @@ class MonitorOrchestrator:
             # cache its owning root so a later connect/file event resolves even
             # after this pid exits.
             self._pid_root[proc_info.pid] = root_pid
+            self._pid_exited.pop(proc_info.pid, None)
             if self._ebpf_file is not None:
                 self._ebpf_file.add_pid(proc_info.pid)
             if self._ebpf_connect is not None:
@@ -656,10 +679,49 @@ class MonitorOrchestrator:
             if root_pid is None:
                 return
             self._pid_root[child_pid] = root_pid
+            self._pid_exited.pop(child_pid, None)
             if self._ebpf_file is not None:
                 self._ebpf_file.add_pid(child_pid)
             if self._ebpf_connect is not None:
                 self._ebpf_connect.add_tracked_pid(child_pid)
+
+    def _on_ebpf_exit(self, pid: int):
+        """A tracked process exited (execve probe, needs handle_exit)."""
+        with self._scanner_lock:
+            if pid in self._pid_root:
+                self._pid_exited.setdefault(pid, time.monotonic())
+
+    def _prune_exited_pids(self, now: float | None = None) -> None:
+        """Forget tracked non-root pids that exited over _PID_EXIT_LINGER ago.
+
+        Bounds _pid_root and the probes' PID maps/sets. Without it they only
+        shrank when a whole agent exited, so a long-running browser agent
+        filled the 8,192-entry BPF maps and new children went untracked.
+        """
+        now = time.monotonic() if now is None else now
+        with self._scanner_lock:
+            roots = {ident[0] for ident in self._agents}
+            if now >= self._next_pid_sweep and os.path.isdir("/proc"):
+                self._next_pid_sweep = now + _PID_SWEEP_INTERVAL
+                for pid in self._pid_root:
+                    if pid not in roots and pid not in self._pid_exited \
+                            and not _pid_alive(pid):
+                        self._pid_exited[pid] = now
+            expired = [
+                pid for pid, t in self._pid_exited.items()
+                if now - t >= _PID_EXIT_LINGER
+            ]
+            for pid in expired:
+                del self._pid_exited[pid]
+                if pid in roots:
+                    continue  # agent roots are removed by _check_agent_exits
+                self._pid_root.pop(pid, None)
+                if self._ebpf_execve is not None:
+                    self._ebpf_execve.remove_pid(pid)
+                if self._ebpf_file is not None:
+                    self._ebpf_file.remove_pid(pid)
+                if self._ebpf_connect is not None:
+                    self._ebpf_connect.remove_tracked_pid(pid)
 
     def _on_ebpf_file_event(self, pid: int, path: str, operation: str, uid: int):
         """Fires per openat/unlinkat/renameat/mkdirat inside a tracked tree."""
@@ -844,9 +906,20 @@ class MonitorOrchestrator:
                     self._ebpf_connect.remove_tracked_pid(root_pid)
                 # Drop this agent's pid->root cache entries so the map doesn't
                 # grow without bound across many short-lived agents.
-                self._pid_root = {
-                    p: r for p, r in self._pid_root.items() if r != root_pid
-                }
+                dropped = [p for p, r in self._pid_root.items() if r == root_pid]
+                for p in dropped:
+                    del self._pid_root[p]
+                    self._pid_exited.pop(p, None)
+                    # Also clear the agent's descendants from the probe maps;
+                    # previously only the root was removed and the rest leaked.
+                    if p == root_pid:
+                        continue
+                    if self._ebpf_execve is not None:
+                        self._ebpf_execve.remove_pid(p)
+                    if self._ebpf_file is not None:
+                        self._ebpf_file.remove_pid(p)
+                    if self._ebpf_connect is not None:
+                        self._ebpf_connect.remove_tracked_pid(p)
             duration = time.time() - state.agent.discovered_at
             event = AuditEvent(
                 timestamp=AuditEvent.now(),

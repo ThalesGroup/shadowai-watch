@@ -337,14 +337,27 @@ class BpfObject:
                 f"kernel may lack a probed symbol)"
             )
 
-    def attach_all(self, prog_names: list[str]) -> None:
-        """Attach each named program to its SEC()-declared hook."""
+    def attach_all(
+        self, prog_names: list[str], optional: tuple[str, ...] | list[str] = ()
+    ) -> None:
+        """Attach each named program to its SEC()-declared hook.
+
+        Programs named in ``optional`` are attached when the object contains
+        them and skipped otherwise, so new Python code keeps working with an
+        object built before that program existed.
+        """
         assert self._obj is not None
-        for pname in prog_names:
+        for pname in list(prog_names) + list(optional):
             prog = self._lib.bpf_object__find_program_by_name(
                 self._obj, pname.encode()
             )
             if not prog:
+                if pname in optional:
+                    log.debug(
+                        "optional program %r not in %s (object predates it)",
+                        pname, self._name,
+                    )
+                    continue
                 raise LibbpfUnavailable(
                     f"program {pname!r} not found in {self._name}"
                 )
@@ -428,7 +441,9 @@ class BpfObject:
         self._rb_cb = None
 
 
-def try_load(obj_name: str, prog_names: list[str]) -> str | None:
+def try_load(
+    obj_name: str, prog_names: list[str], optional: tuple[str, ...] | list[str] = ()
+) -> str | None:
     """Open+load+attach+teardown an object, purely to prove it works.
 
     Returns None on success, or a human-readable reason string on failure.
@@ -442,7 +457,7 @@ def try_load(obj_name: str, prog_names: list[str]) -> str | None:
     try:
         obj.open()
         obj.load()
-        obj.attach_all(prog_names)
+        obj.attach_all(prog_names, optional)
         return None
     except LibbpfUnavailable as e:
         return str(e)

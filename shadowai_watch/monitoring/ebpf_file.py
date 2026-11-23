@@ -67,6 +67,10 @@ _PROGS = [
     "handle_mkdirat",
     "handle_fork",  # in-kernel fork tracking (closes the fork->file-access race)
 ]
+# In-kernel cleanup of exited processes (B4). Optional so an object built
+# before handle_exit existed still loads; the map then only shrinks via the
+# orchestrator's userspace pruning.
+_OPTIONAL_PROGS = ("handle_exit",)
 _MAP_TRACKED = "tracked_pids"
 _MAP_EVENTS = "events"
 
@@ -197,7 +201,7 @@ class EbpfFileProbe:
         self._callback: Callable[[int, str, str, int], None] | None = None
 
     def is_available(self) -> bool:
-        reason = libbpf_loader.try_load(_OBJ, _PROGS)
+        reason = libbpf_loader.try_load(_OBJ, _PROGS, _OPTIONAL_PROGS)
         if reason is not None:
             log.debug("EbpfFileProbe unavailable: %s", reason)
             return False
@@ -210,7 +214,7 @@ class EbpfFileProbe:
         obj = libbpf_loader.BpfObject(_OBJ)
         obj.open()
         obj.load()
-        obj.attach_all(_PROGS)
+        obj.attach_all(_PROGS, _OPTIONAL_PROGS)
         obj.open_ringbuf(_MAP_EVENTS, self._handle_sample)
         self._obj = obj
 

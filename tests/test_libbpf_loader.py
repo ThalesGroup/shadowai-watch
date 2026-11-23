@@ -217,3 +217,65 @@ class TestConnectSampleDecoding:
         daddr = struct.unpack("=I", socket.inet_aton("127.0.0.1"))[0]
         c._handle_sample(self._sample(999, 0, daddr, 8080, 2))
         assert got == [("127.0.0.1", 8080)]
+
+
+class TestOptionalPrograms:
+    """B4: handle_exit is optional so new Python code still loads an object
+    compiled before that program existed."""
+
+    class _FakeLib:
+        def __init__(self, present):
+            self.present = set(present)
+            self.attached = []
+
+        def bpf_object__find_program_by_name(self, obj, name):
+            return name.decode() if name.decode() in self.present else None
+
+        def bpf_program__attach(self, prog):
+            self.attached.append(prog)
+            return len(self.attached)
+
+    def _obj(self, present):
+        obj = object.__new__(L.BpfObject)
+        obj._name = "execve"
+        obj._lib = self._FakeLib(present)
+        obj._obj = 1
+        obj._links = []
+        return obj
+
+    def test_optional_missing_is_skipped(self):
+        obj = self._obj({"handle_exec", "handle_fork"})
+        obj.attach_all(["handle_exec", "handle_fork"], ("handle_exit",))
+        assert obj._lib.attached == ["handle_exec", "handle_fork"]
+
+    def test_optional_present_is_attached(self):
+        obj = self._obj({"handle_exec", "handle_fork", "handle_exit"})
+        obj.attach_all(["handle_exec", "handle_fork"], ("handle_exit",))
+        assert obj._lib.attached == ["handle_exec", "handle_fork", "handle_exit"]
+
+    def test_required_missing_still_raises(self):
+        obj = self._obj({"handle_exec"})
+        with pytest.raises(L.LibbpfUnavailable, match="handle_fork"):
+            obj.attach_all(["handle_exec", "handle_fork"], ("handle_exit",))
+
+
+class TestExecveExitEvent:
+    def test_exit_sample_fires_exit_callback(self):
+        from shadowai_watch.monitoring import ebpf_execve as E
+
+        probe = E.EbpfExecveProbe()
+        exits, forks = [], []
+        probe._exit_callback = exits.append
+        probe._fork_callback = lambda p, c: forks.append((p, c))
+        probe._handle_sample(struct.pack(E._EVENT_FMT, E._EVT_FORK, 10, 0, 0, 11))
+        probe._handle_sample(struct.pack(E._EVENT_FMT, E._EVT_EXIT, 11, 0, 0, 0))
+        assert forks == [(10, 11)]
+        assert exits == [11]
+
+    def test_handle_exit_listed_as_optional_everywhere(self):
+        from shadowai_watch.discovery import ebpf_connect
+        from shadowai_watch.monitoring import ebpf_execve, ebpf_file
+
+        for mod in (ebpf_execve, ebpf_file, ebpf_connect):
+            assert "handle_exit" in mod._OPTIONAL_PROGS
+            assert "handle_exit" not in mod._PROGS
