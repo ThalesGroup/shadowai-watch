@@ -75,7 +75,7 @@ static __always_inline int emit(__u32 op, __s32 flags, const char *filename)
 
 // Generic sys_enter argument slots (x86_64/aarch64 syscall ABI order):
 //   openat(dfd, filename, flags, mode)     -> args[1]=filename, args[2]=flags
-//   openat2(dfd, filename, how, size)      -> args[1]=filename
+//   openat2(dfd, filename, how, size)      -> args[1]=filename, args[2]=how
 //   unlinkat(dfd, pathname, flag)          -> args[1]=pathname
 //   renameat2(olddfd, old, newdfd, new, .) -> args[3]=newname
 //   renameat(olddfd, old, newdfd, new)     -> args[3]=newname
@@ -112,7 +112,16 @@ int handle_openat(struct trace_event_raw_sys_enter *ctx)
 SEC("tracepoint/syscalls/sys_enter_openat2")
 int handle_openat2(struct trace_event_raw_sys_enter *ctx)
 {
-    return emit(OP_OPEN, 0, (const char *)ctx->args[1]);
+    // openat2 passes its flags inside struct open_how (args[2]), not as an
+    // argument. Its first member is __u64 flags (stable UAPI layout), so read
+    // just that from user memory; sending 0 made every openat2 write look like
+    // a read. Open flags fit in 32 bits (openat2 rejects unknown upper bits).
+    // If the read fails, flags stays 0 (classified as a read, as before).
+    __u64 flags = 0;
+    const void *how = (const void *)ctx->args[2];
+    if (how)
+        bpf_probe_read_user(&flags, sizeof(flags), how);
+    return emit(OP_OPEN, (__s32)flags, (const char *)ctx->args[1]);
 }
 
 SEC("tracepoint/syscalls/sys_enter_unlinkat")
