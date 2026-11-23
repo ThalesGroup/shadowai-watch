@@ -380,3 +380,47 @@ class TestMainFlags:
         result = _run(["--log-file", str(custom_log), "log"])
         assert result.exit_code == 0
         assert str(custom_log) in result.output
+
+
+class TestLogTableEscapes:
+    """S4: `log --format table` must not pass agent-controlled escape
+    sequences to the terminal; JSON output stays byte-identical."""
+
+    def _seed(self, path: Path, entries):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w") as f:
+            for entry in entries:
+                f.write(json.dumps(entry) + "\n")
+
+    ENTRIES = [
+        {"event": {"event_type": "command_executed", "agent_pid": 1,
+                   "timestamp": "2026-01-01T00:00:00.000Z",
+                   "process_cmdline": ["sh", "-c", "\x1b]52;c;cHduZWQ=\x07\x1b[2J"]}},
+        {"event": {"event_type": "file_accessed", "agent_pid": 1,
+                   "timestamp": "2026-01-01T00:00:00.000Z",
+                   "operation": "open_read", "path": "/x\rFAKE"}},
+        {"event": {"event_type": "network_connection", "agent_pid": 1,
+                   "timestamp": "2026-01-01T00:00:00.000Z",
+                   "remote_hostname": "h\x9b2J", "remote_port": 443}},
+        {"event": {"event_type": "agent_discovered\x1b[2J", "agent_pid": "1\x07",
+                   "timestamp": "2026\r"}},
+    ]
+
+    def test_table_output_has_no_raw_controls(self, home):
+        log_path = home / "audit.jsonl"
+        self._seed(log_path, self.ENTRIES)
+        result = _run(["--log-file", str(log_path), "log", "--format", "table"])
+        assert result.exit_code == 0
+        body = result.output.replace("\n", "")
+        assert not any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F for c in body), repr(result.output)
+        assert "\\x1b]52;c;cHduZWQ=\\x07\\x1b[2J" in result.output
+        assert "/x\\x0dFAKE" in result.output
+        assert "h\\x9b2J" in result.output
+        assert len(result.output.strip().split("\n")) == len(self.ENTRIES)
+
+    def test_json_output_unchanged(self, home):
+        log_path = home / "audit.jsonl"
+        self._seed(log_path, self.ENTRIES)
+        result = _run(["--log-file", str(log_path), "log", "--format", "json"])
+        assert result.exit_code == 0
+        assert result.output == "".join(json.dumps(e) + "\n" for e in self.ENTRIES)

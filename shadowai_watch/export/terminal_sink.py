@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 from datetime import datetime
 from typing import Any, TextIO
@@ -36,6 +37,24 @@ _AGENT_PALETTE = [
     "\x1b[38;5;213m",  # pink
     "\x1b[38;5;141m",  # purple
 ]
+
+
+# C0 controls (incl. ESC, which starts CSI/OSC sequences, BEL, CR, LF, TAB),
+# DEL, and C1 controls (incl. the 8-bit CSI 0x9b and OSC 0x9d introducers).
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def safe_text(value: Any) -> str:
+    """Render agent-controlled text inert for a terminal.
+
+    Cmdlines, paths and hostnames come from the monitored agent. Printed raw,
+    they can carry escape sequences that clear or rewrite the screen (CSI),
+    set the clipboard or window title (OSC 52 / OSC 0) or overwrite the line
+    with a carriage return. Every control character is shown as a visible
+    ``\\xNN`` instead, so the sequence is displayed rather than executed.
+    """
+    text = value if isinstance(value, str) else str(value)
+    return _CONTROL_RE.sub(lambda m: f"\\x{ord(m.group()):02x}", text)
 
 
 class TerminalSink:
@@ -72,14 +91,16 @@ class TerminalSink:
 
     def format(self, envelope: dict[str, Any]) -> str:
         event = envelope.get("event", {})
-        ts = _format_timestamp(event.get("timestamp", ""))
-        event_type = event.get("event_type", "?")
-        agent_pid = event.get("agent_pid", 0)
+        ts = safe_text(_format_timestamp(event.get("timestamp", "")))
+        event_type = safe_text(event.get("event_type", "?"))
+        raw_pid = event.get("agent_pid", 0)
+        agent_pid = safe_text(raw_pid)
         detail = format_event_detail(event)
 
         if self._use_color:
             tag = f"{TAG}[{event_type}]{RESET}"
-            pid_color = _AGENT_PALETTE[agent_pid % len(_AGENT_PALETTE)]
+            color_idx = raw_pid if isinstance(raw_pid, int) else 0
+            pid_color = _AGENT_PALETTE[color_idx % len(_AGENT_PALETTE)]
             pid_label = f"{pid_color}PID {agent_pid}{RESET}"
             ts_part = f"{DIM}{ts}{RESET}"
         else:
@@ -91,7 +112,15 @@ class TerminalSink:
 
 
 def format_event_detail(event: dict[str, Any]) -> str:
-    """Render the event-specific suffix shown after the PID column."""
+    """Render the event-specific suffix shown after the PID column.
+
+    Every field in it is agent-controlled, so the result is passed through
+    safe_text() (the literal separators added here contain no controls).
+    """
+    return safe_text(_format_event_detail_raw(event))
+
+
+def _format_event_detail_raw(event: dict[str, Any]) -> str:
     etype = event.get("event_type", "")
     if etype == "agent_discovered":
         cmdline = event.get("agent_cmdline", []) or []
@@ -99,10 +128,10 @@ def format_event_detail(event: dict[str, Any]) -> str:
         provider = event.get("llm_provider", "?")
         runtime = event.get("llm_runtime")
         tag = f" [{runtime}]" if runtime == "local" else ""
-        return f"{' '.join(cmdline[:4])} -> {domain} ({provider}){tag}"
+        return f"{' '.join(map(str, cmdline[:4]))} -> {domain} ({provider}){tag}"
     if etype == "command_executed":
         cmdline = event.get("process_cmdline", []) or []
-        return " ".join(cmdline[:4])
+        return " ".join(map(str, cmdline[:4]))
     if etype == "file_modified":
         return f"{event.get('operation', '?')} {event.get('path', '?')}"
     if etype == "file_accessed":

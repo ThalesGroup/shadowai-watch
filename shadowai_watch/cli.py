@@ -23,6 +23,7 @@ import click
 
 from shadowai_watch import __version__
 from shadowai_watch.config import ShadowAIWatchConfig, ExportConfig, LLM_PROVIDER_DOMAINS
+from shadowai_watch.export.terminal_sink import safe_text
 
 
 @click.group()
@@ -260,10 +261,10 @@ def scan(ctx, fmt):
         click.echo(f"{'PID':<8} {'PROVIDER':<12} {'DOMAIN':<35} {'COMMAND'}")
         click.echo("-" * 90)
         for proc_info, provider, domain in discovered:
-            cmd = " ".join(proc_info.cmdline[:4])
+            cmd = safe_text(" ".join(proc_info.cmdline[:4]))
             if len(cmd) > 40:
                 cmd = cmd[:37] + "..."
-            click.echo(f"{proc_info.pid:<8} {provider:<12} {domain:<35} {cmd}")
+            click.echo(f"{proc_info.pid:<8} {safe_text(provider):<12} {safe_text(domain):<35} {cmd}")
 
 
 @main.command("log")
@@ -588,13 +589,16 @@ def _print_entry(entry: dict, fmt: str):
         click.echo(json.dumps(entry))
         return
 
+    # Table output goes to a terminal: every field is agent-controlled (or
+    # read back from a log file that could be edited), so all of them pass
+    # through safe_text(). JSON output above is already escaped by json.dumps.
     ev = entry.get("event", entry)
-    ts = ev.get("timestamp", "")[:19]
+    ts = safe_text(str(ev.get("timestamp", ""))[:19])
     etype = ev.get("event_type", "?")
-    pid = ev.get("agent_pid", "?")
+    pid = safe_text(ev.get("agent_pid", "?"))
     detail = ""
     if etype == "command_executed":
-        detail = " ".join(ev.get("process_cmdline", [])[:4])
+        detail = " ".join(map(str, ev.get("process_cmdline", [])[:4]))
     elif etype == "file_modified":
         detail = f"{ev.get('operation', '?')} {ev.get('path', '?')}"
     elif etype == "file_accessed":
@@ -607,4 +611,4 @@ def _print_entry(entry: dict, fmt: str):
         detail = f"{ev.get('llm_domain', '?')} ({ev.get('llm_provider', '?')}){tag}"
     elif etype == "agent_exited":
         detail = f"duration={ev.get('duration_seconds', '?')}s"
-    click.echo(f"{ts} [{etype:<20}] PID {pid}: {detail}")
+    click.echo(f"{ts} [{safe_text(etype):<20}] PID {pid}: {safe_text(detail)}")
