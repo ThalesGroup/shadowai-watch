@@ -19,7 +19,7 @@ import pytest
 from click.testing import CliRunner
 
 from shadowai_watch.cli import main
-from shadowai_watch.config import LLM_PROVIDER_DOMAINS
+from shadowai_watch.config import LLM_PROVIDER_DOMAINS, ShadowAIWatchConfig
 from shadowai_watch.models import ProcessInfo
 
 
@@ -424,3 +424,129 @@ class TestLogTableEscapes:
         result = _run(["--log-file", str(log_path), "log", "--format", "json"])
         assert result.exit_code == 0
         assert result.output == "".join(json.dumps(e) + "\n" for e in self.ENTRIES)
+
+
+# --- S5: API key handling and cleartext transport ---------------------------
+
+
+class _StopWatch(Exception):
+    """Raised from a stub to end `watch` right after option handling."""
+
+
+@pytest.fixture
+def stop_before_monitoring(monkeypatch):
+    """Capture the final config and stop `watch` before any backend starts."""
+    from shadowai_watch.util import privileges
+
+    seen = {}
+
+    def _detect(cls):
+        raise _StopWatch()
+
+    monkeypatch.setattr(privileges.Privileges, "detect", classmethod(_detect))
+    orig = ShadowAIWatchConfig.__init__
+
+    def _capture(self, *a, **k):
+        orig(self, *a, **k)
+        seen["config"] = self
+
+    monkeypatch.setattr(ShadowAIWatchConfig, "__init__", _capture)
+    return seen
+
+
+def _watch(args):
+    return CliRunner().invoke(main, ["watch", *args])
+
+
+class TestApiKeyAndTransport:
+    def test_argv_key_warns_but_still_works(self, home, stop_before_monitoring):
+        r = _watch(["--dashboard-url", "https://dash.example.com/api/ingest/events/batch",
+                    "--dashboard-api-key", "argv-key"])
+        assert isinstance(r.exception, _StopWatch)
+        assert "--dashboard-api-key puts the API key on the command line" in r.output
+        assert stop_before_monitoring["config"].export.api_key == "argv-key"
+        assert "argv-key" not in r.output  # the warning never echoes the key
+
+    def test_export_api_key_argv_warns(self, home, stop_before_monitoring):
+        r = _watch(["--export-url", "https://x.example.com/e", "--export-api-key", "k"])
+        assert "--export-api-key puts the API key on the command line" in r.output
+
+    def test_api_key_file(self, home, tmp_path, stop_before_monitoring):
+        keyfile = tmp_path / "key"
+        keyfile.write_text("file-key\n")
+        keyfile.chmod(0o600)
+        r = _watch(["--dashboard-url", "https://dash.example.com/api/ingest/events/batch",
+                    "--api-key-file", str(keyfile)])
+        assert isinstance(r.exception, _StopWatch)
+        assert stop_before_monitoring["config"].export.api_key == "file-key"
+        assert "WARNING" not in r.output
+        assert "file-key" not in r.output
+
+    def test_api_key_file_world_readable_warns(self, home, tmp_path, stop_before_monitoring):
+        keyfile = tmp_path / "key"
+        keyfile.write_text("file-key\n")
+        keyfile.chmod(0o644)
+        r = _watch(["--dashboard-url", "https://d.example.com/x", "--api-key-file", str(keyfile)])
+        assert "accessible by group/others" in r.output
+
+    def test_api_key_file_empty_is_usage_error(self, home, tmp_path, stop_before_monitoring):
+        keyfile = tmp_path / "key"
+        keyfile.write_text("\n")
+        keyfile.chmod(0o600)
+        r = _watch(["--api-key-file", str(keyfile)])
+        assert r.exit_code == 2 and "is empty" in r.output
+
+    def test_env_key_overridden_by_file(self, home, tmp_path, monkeypatch, stop_before_monitoring):
+        monkeypatch.setenv("SHADOWAI_WATCH_EXPORT_API_KEY", "env-key")
+        keyfile = tmp_path / "key"
+        keyfile.write_text("file-key")
+        keyfile.chmod(0o600)
+        _watch(["--dashboard-url", "https://d.example.com/x", "--api-key-file", str(keyfile)])
+        assert stop_before_monitoring["config"].export.api_key == "file-key"
+
+    def test_cleartext_token_warns_today(self, home, tmp_path, stop_before_monitoring):
+        keyfile = tmp_path / "key"
+        keyfile.write_text("k")
+        keyfile.chmod(0o600)
+        r = _watch(["--dashboard-host", "dashboard.example.com:8000",
+                    "--api-key-file", str(keyfile)])
+        # Q3 open: still allowed (behaviour unchanged), but loudly flagged.
+        assert isinstance(r.exception, _StopWatch)
+        assert "sent in cleartext over http://" in r.output
+        cfg = stop_before_monitoring["config"]
+        assert cfg.export.endpoint_url == "http://dashboard.example.com:8000/api/ingest/events/batch"
+
+    def test_insecure_http_silences_warning(self, home, tmp_path, stop_before_monitoring):
+        keyfile = tmp_path / "key"
+        keyfile.write_text("k")
+        keyfile.chmod(0o600)
+        r = _watch(["--dashboard-host", "dashboard.example.com:8000",
+                    "--api-key-file", str(keyfile), "--insecure-http"])
+        assert "cleartext" not in r.output
+
+    @pytest.mark.parametrize("url, key, warned", [
+        ("https://d.example.com/x", "k", False),
+        ("http://d.example.com/x", "", False),         # no token, nothing to leak
+        ("http://127.0.0.1:8000/x", "k", False),       # loopback
+        ("http://localhost:8000/x", "k", False),
+        ("http://[::1]:8000/x", "k", False),
+        ("http://10.0.0.5:8000/x", "k", True),
+        ("HTTP://d.example.com/x", "k", True),
+    ])
+    def test_check_cleartext_token_matrix(self, url, key, warned, capsys):
+        from shadowai_watch.cli import _check_cleartext_token
+        _check_cleartext_token(url, key, insecure_http=False)
+        assert ("cleartext" in capsys.readouterr().err) is warned
+
+    def test_refuse_mode_ready_for_q3(self):
+        import click as _click
+        from shadowai_watch.cli import _check_cleartext_token
+        with pytest.raises(_click.UsageError, match="--insecure-http"):
+            _check_cleartext_token("http://d.example.com/x", "k", False, refuse=True)
+        _check_cleartext_token("http://d.example.com/x", "k", True, refuse=True)
+
+    def test_replay_argv_key_warns(self, home):
+        r = CliRunner().invoke(main, ["export-replay", "--url", "https://d.example.com/x",
+                                      "--api-key", "k", "--from-log",
+                                      str(home / "missing.jsonl")])
+        assert "--api-key puts the API key on the command line" in r.output

@@ -14,9 +14,12 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
+import stat
 import sys
+import urllib.parse
 from pathlib import Path
 
 import click
@@ -53,26 +56,104 @@ def main(ctx, log_file, verbose, quiet):
     ctx.obj["config"] = config
 
 
+# --- export credentials and transport (S5) ---------------------------------
+#
+# FIX_PLAN 2026-11-18 Q3 is still open: the booth dashboard is plain HTTP on
+# port 8000. Until it is decided, a bearer token over cleartext http:// is
+# WARNED about rather than refused, and --dashboard-host keeps its http://
+# default. Once decided: set this to True and switch the --dashboard-host
+# scheme to https:// (then --insecure-http becomes the explicit opt-out).
+REFUSE_CLEARTEXT_TOKEN = False
+
+_ARGV_KEY_WARNING = (
+    "WARNING: {flag} puts the API key on the command line, where other local "
+    "users can read it (ps, /proc/<pid>/cmdline). Prefer the "
+    "SHADOWAI_WATCH_EXPORT_API_KEY environment variable or --api-key-file."
+)
+
+
+def _is_loopback_host(host: str | None) -> bool:
+    if not host:
+        return False
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _check_cleartext_token(
+    url: str | None,
+    api_key: str | None,
+    insecure_http: bool,
+    refuse: bool | None = None,
+) -> None:
+    """Warn (or, once Q3 is decided, refuse) a bearer token over plain http://.
+
+    Loopback endpoints are exempt: the token does not leave the host.
+    """
+    if refuse is None:
+        refuse = REFUSE_CLEARTEXT_TOKEN
+    if not url or not api_key or insecure_http:
+        return
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme.lower() != "http" or _is_loopback_host(parts.hostname):
+        return
+    msg = (
+        f"the API key would be sent in cleartext over http:// to "
+        f"{parts.hostname}. Use an https:// endpoint (--dashboard-url / "
+        f"--export-url), or pass --insecure-http to accept this explicitly."
+    )
+    if refuse:
+        raise click.UsageError(msg)
+    click.echo(f"WARNING: {msg}", err=True)
+
+
+def _read_api_key_file(path: str) -> str:
+    """Read an API key from a file (first line, whitespace stripped)."""
+    p = Path(path)
+    try:
+        mode = p.stat().st_mode
+        text = p.read_text()
+    except OSError as e:
+        raise click.UsageError(f"cannot read --api-key-file {path}: {e}")
+    if mode & (stat.S_IRWXG | stat.S_IRWXO):
+        click.echo(
+            f"WARNING: --api-key-file {path} is accessible by group/others "
+            f"(mode {stat.S_IMODE(mode):o}); chmod 600 it.",
+            err=True,
+        )
+    lines = text.splitlines()
+    key = lines[0].strip() if lines else ""
+    if not key:
+        raise click.UsageError(f"--api-key-file {path} is empty")
+    return key
+
+
 @main.command()
 @click.option("--mode", type=click.Choice(["auto", "polling", "sni", "ebpf", "all"]), default="auto")
 @click.option("--interval", type=float, default=0.2, help="Scan interval in seconds")
 @click.option("--dns-interval", type=float, default=60.0, help="DNS refresh interval")
 @click.option("--watch-depth", type=int, default=3, help="Inotify recursive depth")
 @click.option("--export-url", default=None, help="Export endpoint URL")
-@click.option("--export-api-key", default=None, help="Export API key (prefer env var SHADOWAI_WATCH_EXPORT_API_KEY)")
+@click.option("--export-api-key", default=None, help="Export API key (visible in the process list; prefer --api-key-file or env var SHADOWAI_WATCH_EXPORT_API_KEY)")
+@click.option("--api-key-file", type=click.Path(dir_okay=False), default=None, help="Read the export/dashboard API key from this file (first line). Keeps it out of the process list.")
+@click.option("--insecure-http", is_flag=True, help="Accept sending the API key over plain http:// to a non-loopback host (silences the warning).")
 @click.option("--export-ca-bundle", default=None, help="CA bundle for export TLS")
 @click.option("--export-batch-size", type=int, default=None, help="Events per export batch")
 @click.option("--export-no-tls-verify", is_flag=True, help="Disable TLS verification for export")
 @click.option("--export-file", type=click.Path(), default=None, help="Also write export envelopes to a JSONL file (can run alongside --dashboard-host)")
 @click.option("--dashboard-host", default=None, help="Dashboard host as HOST:PORT (e.g. dashboard.example.com:8443). Assumes http:// and /api/ingest/events/batch.")
 @click.option("--dashboard-url", default=None, help="Full dashboard ingest URL. Use instead of --dashboard-host for custom scheme/path.")
-@click.option("--dashboard-api-key", default=None, help="Dashboard bearer token (prefer env var SHADOWAI_WATCH_EXPORT_API_KEY)")
+@click.option("--dashboard-api-key", default=None, help="Dashboard bearer token (visible in the process list; prefer --api-key-file or env var SHADOWAI_WATCH_EXPORT_API_KEY)")
 @click.option("--dashboard-no-tls-verify", is_flag=True, help="Disable TLS verification for dashboard endpoint")
 @click.option("--heartbeat-interval", type=float, default=None, help="Seconds between dashboard heartbeats (0 disables). Default 30s or SHADOWAI_WATCH_HEARTBEAT_INTERVAL.")
 @click.option("--no-terminal", is_flag=True, help="Suppress colored per-event terminal output")
 @click.pass_context
 def watch(ctx, mode, interval, dns_interval, watch_depth,
-          export_url, export_api_key, export_ca_bundle, export_batch_size,
+          export_url, export_api_key, api_key_file, insecure_http,
+          export_ca_bundle, export_batch_size,
           export_no_tls_verify, export_file,
           dashboard_host, dashboard_url, dashboard_api_key, dashboard_no_tls_verify,
           heartbeat_interval,
@@ -88,6 +169,11 @@ def watch(ctx, mode, interval, dns_interval, watch_depth,
     config.dns_interval = dns_interval
     config.watch_depth = watch_depth
 
+    # Key precedence: env var < --api-key-file < --dashboard-api-key /
+    # --export-api-key (argv keys still work, with a warning).
+    if api_key_file:
+        config.export.api_key = _read_api_key_file(api_key_file)
+
     # --dashboard-* are aliases for --export-* targeting the dashboard endpoint.
     if dashboard_host:
         config.export.endpoint_url = f"http://{dashboard_host}/api/ingest/events/batch"
@@ -96,6 +182,7 @@ def watch(ctx, mode, interval, dns_interval, watch_depth,
         config.export.endpoint_url = dashboard_url
         config.export.enabled = True
     if dashboard_api_key:
+        click.echo(_ARGV_KEY_WARNING.format(flag="--dashboard-api-key"), err=True)
         config.export.api_key = dashboard_api_key
     if dashboard_no_tls_verify:
         config.export.verify_tls = False
@@ -104,6 +191,7 @@ def watch(ctx, mode, interval, dns_interval, watch_depth,
         config.export.endpoint_url = export_url
         config.export.enabled = True
     if export_api_key:
+        click.echo(_ARGV_KEY_WARNING.format(flag="--export-api-key"), err=True)
         config.export.api_key = export_api_key
     if export_ca_bundle:
         config.export.ca_bundle = export_ca_bundle
@@ -116,6 +204,10 @@ def watch(ctx, mode, interval, dns_interval, watch_depth,
         config.export.enabled = True
     if heartbeat_interval is not None:
         config.export.heartbeat_interval = heartbeat_interval
+
+    _check_cleartext_token(
+        config.export.endpoint_url, config.export.api_key, insecure_http
+    )
 
     from shadowai_watch.monitoring.orchestrator import MonitorOrchestrator
     from shadowai_watch.discovery.ebpf_connect import EbpfConnectProbe
@@ -359,14 +451,21 @@ def export_status(ctx):
 
 @main.command("export-replay")
 @click.option("--url", required=True, help="Export endpoint URL")
-@click.option("--api-key", default="", help="Export API key")
+@click.option("--api-key", default="", help="Export API key (visible in the process list; prefer --api-key-file or env var SHADOWAI_WATCH_EXPORT_API_KEY)")
+@click.option("--api-key-file", type=click.Path(dir_okay=False), default=None, help="Read the API key from this file (first line)")
+@click.option("--insecure-http", is_flag=True, help="Accept sending the API key over plain http:// to a non-loopback host")
 @click.option("--from-log", "source", default=None, help="Source log file (default: audit log)")
 @click.option("--no-tls-verify", is_flag=True, help="Disable TLS verification")
 @click.pass_context
-def export_replay(ctx, url, api_key, source, no_tls_verify):
+def export_replay(ctx, url, api_key, api_key_file, insecure_http, source, no_tls_verify):
     """Replay local audit log to an export server."""
     config: ShadowAIWatchConfig = ctx.obj["config"]
     source_path = Path(source) if source else config.log_file
+    if api_key:
+        click.echo(_ARGV_KEY_WARNING.format(flag="--api-key"), err=True)
+    elif api_key_file:
+        api_key = _read_api_key_file(api_key_file)
+    _check_cleartext_token(url, api_key or config.export.api_key, insecure_http)
 
     if not source_path.exists():
         click.echo(f"Source file not found: {source_path}")
