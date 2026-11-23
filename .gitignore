@@ -6,7 +6,6 @@ dist/
 build/
 *.egg
 .pytest_cache/
-docs/
 
 # Build-time-only BPF input, regenerated from kernel BTF by bpf/build.sh.
 # NOT shipped and NOT needed at runtime. The compiled shadowai_watch/bpf_obj/

@@ -63,7 +63,7 @@ def main(ctx, log_file, verbose, quiet):
 @click.option("--export-batch-size", type=int, default=None, help="Events per export batch")
 @click.option("--export-no-tls-verify", is_flag=True, help="Disable TLS verification for export")
 @click.option("--export-file", type=click.Path(), default=None, help="Also write export envelopes to a JSONL file (can run alongside --dashboard-host)")
-@click.option("--dashboard-host", default=None, help="Dashboard host as HOST:PORT (e.g. 172.31.13.7:8000). Assumes http:// and /api/ingest/events/batch.")
+@click.option("--dashboard-host", default=None, help="Dashboard host as HOST:PORT (e.g. dashboard.example.com:8443). Assumes http:// and /api/ingest/events/batch.")
 @click.option("--dashboard-url", default=None, help="Full dashboard ingest URL. Use instead of --dashboard-host for custom scheme/path.")
 @click.option("--dashboard-api-key", default=None, help="Dashboard bearer token (prefer env var SHADOWAI_WATCH_EXPORT_API_KEY)")
 @click.option("--dashboard-no-tls-verify", is_flag=True, help="Disable TLS verification for dashboard endpoint")
