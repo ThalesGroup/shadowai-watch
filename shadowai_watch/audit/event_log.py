@@ -14,9 +14,12 @@
 
 from __future__ import annotations
 
+import errno
+import fcntl
 import json
 import logging
 import os
+import stat
 import threading
 from pathlib import Path
 from typing import Any, Callable
@@ -27,6 +30,44 @@ from shadowai_watch.export.host_info import HostInfo
 from shadowai_watch.models import AuditEvent
 
 log = logging.getLogger(__name__)
+
+DEFAULT_BACKUP_COUNT = 5
+
+
+def open_append_nofollow(path: Path):
+    """Open `path` for appending without following a symlink.
+
+    The watcher often runs as root while the log lives in a user-writable
+    directory; a plain open(path, "a") would follow a planted symlink and
+    append to (or create) any file on the system. O_NOFOLLOW refuses a
+    symlinked final component, O_NONBLOCK keeps a planted FIFO from blocking
+    the open, and anything that is not a regular file is rejected. New files
+    are created 0600.
+    """
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    flags |= getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(path, flags, 0o600)
+    except OSError as e:
+        # Linux/macOS report a symlink under O_NOFOLLOW as ELOOP, FreeBSD as EMLINK.
+        if e.errno in (errno.ELOOP, errno.EMLINK):
+            raise OSError(
+                e.errno, "refusing to open audit log through a symlink", str(path)
+            ) from e
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(
+                errno.EINVAL, "refusing to open audit log: not a regular file", str(path)
+            )
+        # Regular file: O_NONBLOCK has no effect, but clear it for tidiness.
+        fl = fcntl.fcntl(fd, fcntl.F_GETFL)
+        fcntl.fcntl(fd, fcntl.F_SETFL, fl & ~os.O_NONBLOCK)
+        return os.fdopen(fd, "a")
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 class EventLog:
@@ -44,9 +85,11 @@ class EventLog:
         dedup_max: int = 10_000,
         on_write: Callable[[dict[str, Any]], None] | None = None,
         envelope_builder: EnvelopeBuilder | None = None,
+        backup_count: int = DEFAULT_BACKUP_COUNT,
     ):
         self._log_file = log_file
         self._max_size = max_size
+        self._backup_count = max(1, backup_count)
         self._dedup = EventDeduplicator(dedup_max)
         self._lock = threading.Lock()
         self._file = None
@@ -56,7 +99,7 @@ class EventLog:
 
     def open(self):
         self._log_file.parent.mkdir(parents=True, exist_ok=True)
-        self._file = open(self._log_file, "a")
+        self._file = open_append_nofollow(self._log_file)
         log.info("Audit log: %s", self._log_file)
 
     def write(self, event: AuditEvent) -> bool:
@@ -89,15 +132,27 @@ class EventLog:
             return
         if size >= self._max_size:
             self._file.close()
-            rotated = self._log_file.with_suffix(
-                f".{self._log_file.suffix}.1"
-            )
-            # Simple single-file rotation
-            if rotated.exists():
-                rotated.unlink()
-            self._log_file.rename(rotated)
-            self._file = open(self._log_file, "a")
+            self._file = None
+            # audit.jsonl -> audit.jsonl.1 -> ... -> audit.jsonl.N (oldest
+            # dropped). rename/unlink act on links themselves, never on
+            # their targets.
+            oldest = self._rotated_name(self._backup_count)
+            try:
+                os.unlink(oldest)
+            except FileNotFoundError:
+                pass
+            for i in range(self._backup_count - 1, 0, -1):
+                try:
+                    os.replace(self._rotated_name(i), self._rotated_name(i + 1))
+                except FileNotFoundError:
+                    pass
+            rotated = self._rotated_name(1)
+            os.replace(self._log_file, rotated)
+            self._file = open_append_nofollow(self._log_file)
             log.info("Rotated audit log to %s", rotated)
+
+    def _rotated_name(self, index: int) -> Path:
+        return self._log_file.with_name(f"{self._log_file.name}.{index}")
 
     def close(self):
         with self._lock:

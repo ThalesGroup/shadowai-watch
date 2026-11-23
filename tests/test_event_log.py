@@ -211,3 +211,132 @@ class TestEventDeduplicator:
         assert not dedup.is_duplicate(e1)
         assert dedup.is_duplicate(e_same)
         assert not dedup.is_duplicate(e_ms_off)
+
+
+# --- S3/S6: safe open and rotation -----------------------------------------
+
+import os
+import stat
+
+import pytest
+
+
+def _distinct_event(i: int) -> AuditEvent:
+    return _make_event(
+        agent_pid=10_000 + i,
+        data={"process_pid": i, "process_cmdline": ["cmd", str(i), "x" * 200]},
+    )
+
+
+class TestSafeOpen:
+    def test_symlink_refused_and_target_untouched(self, tmp_path):
+        target = tmp_path / "victim.conf"
+        target.write_text("original\n")
+        link = tmp_path / "audit.jsonl"
+        link.symlink_to(target)
+        elog = EventLog(link)
+        with pytest.raises(OSError, match="symlink"):
+            elog.open()
+        assert target.read_text() == "original\n"
+
+    def test_dangling_symlink_not_created(self, tmp_path):
+        target = tmp_path / "would-be-created"
+        link = tmp_path / "audit.jsonl"
+        link.symlink_to(target)
+        with pytest.raises(OSError):
+            EventLog(link).open()
+        assert not target.exists()
+
+    def test_fifo_refused_without_blocking(self, tmp_path):
+        fifo = tmp_path / "audit.jsonl"
+        os.mkfifo(fifo)
+        with pytest.raises(OSError):
+            EventLog(fifo).open()
+
+    def test_new_file_mode_0600(self, tmp_path):
+        log_path = tmp_path / "audit.jsonl"
+        elog = EventLog(log_path)
+        elog.open()
+        elog.write(_make_event())
+        elog.close()
+        assert stat.S_IMODE(log_path.stat().st_mode) == 0o600
+
+    def test_appends_to_existing_file(self, tmp_path):
+        log_path = tmp_path / "audit.jsonl"
+        log_path.write_text('{"pre": "existing"}\n')
+        elog = EventLog(log_path)
+        elog.open()
+        elog.write(_make_event())
+        elog.close()
+        lines = log_path.read_text().splitlines()
+        assert lines[0] == '{"pre": "existing"}' and len(lines) == 2
+
+
+class TestRotation:
+    def test_rotated_names_and_count(self, tmp_path):
+        log_path = tmp_path / "audit.jsonl"
+        elog = EventLog(log_path, max_size=1)  # rotate before every write
+        elog.open()
+        for i in range(12):
+            elog.write(_distinct_event(i))
+        elog.close()
+        names = sorted(p.name for p in tmp_path.iterdir())
+        assert names == [
+            "audit.jsonl", "audit.jsonl.1", "audit.jsonl.2", "audit.jsonl.3",
+            "audit.jsonl.4", "audit.jsonl.5",
+        ]
+        assert not any(".." in n for n in names)  # old bug: audit..jsonl.1
+
+        def pid_in(p):
+            return json.loads(p.read_text().splitlines()[-1])["event"]["agent_pid"]
+
+        # Newest in audit.jsonl, then .1 (previous), ... .5 (oldest kept).
+        assert pid_in(log_path) == 10_011
+        assert [pid_in(tmp_path / f"audit.jsonl.{i}") for i in range(1, 6)] == [
+            10_010, 10_009, 10_008, 10_007, 10_006,
+        ]
+
+    def test_backup_count_configurable(self, tmp_path):
+        log_path = tmp_path / "audit.jsonl"
+        elog = EventLog(log_path, max_size=1, backup_count=2)
+        elog.open()
+        for i in range(6):
+            elog.write(_distinct_event(i))
+        elog.close()
+        assert sorted(p.name for p in tmp_path.iterdir()) == [
+            "audit.jsonl", "audit.jsonl.1", "audit.jsonl.2",
+        ]
+
+    def test_symlink_planted_at_rotated_name_not_followed(self, tmp_path):
+        victim = tmp_path / "victim"
+        victim.write_text("keep\n")
+        log_path = tmp_path / "audit.jsonl"
+        (tmp_path / "audit.jsonl.1").symlink_to(victim)
+        (tmp_path / "audit.jsonl.5").symlink_to(victim)
+        elog = EventLog(log_path, max_size=1)
+        elog.open()
+        for i in range(8):
+            elog.write(_distinct_event(i))
+        elog.close()
+        assert victim.read_text() == "keep\n"
+
+    def test_symlink_swapped_in_at_rotation_refused(self, tmp_path, monkeypatch):
+        """If the live name is replaced by a symlink between rotate and reopen,
+        the reopen refuses it instead of following it."""
+        victim = tmp_path / "victim"
+        victim.write_text("keep\n")
+        log_path = tmp_path / "audit.jsonl"
+        elog = EventLog(log_path, max_size=1)
+        elog.open()
+        elog.write(_distinct_event(0))
+        real_replace = os.replace
+
+        def replace_then_plant(src, dst):
+            real_replace(src, dst)
+            if os.fspath(src) == os.fspath(log_path):
+                os.symlink(victim, log_path)
+
+        monkeypatch.setattr(os, "replace", replace_then_plant)
+        with pytest.raises(OSError, match="symlink"):
+            elog.write(_distinct_event(1))
+        assert victim.read_text() == "keep\n"
