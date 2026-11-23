@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import os
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -117,6 +118,44 @@ class ShadowAIWatchConfig:
         default_factory=lambda: Path.home() / ".shadowai_watch" / "ignored_vendors.jsonl"
     )
     export: ExportConfig = field(default_factory=ExportConfig)
+    # T3: apply ignore patterns that match >= half the known AI vendors.
+    allow_broad_ignore: bool = False
+
+    def state_trust_warnings(self, euid: int | None = None) -> list[str]:
+        """T2: when running as root, list state paths a non-root user controls.
+
+        The vendor lists decide what is monitored and the audit log is the
+        record. Under `sudo -E` they live in the invoking user's home, so that
+        user (or anything running as them, such as the agent being watched)
+        can edit them. Advisory only: nothing is refused.
+        """
+        if euid is None:
+            euid = os.geteuid() if hasattr(os, "geteuid") else -1
+        if euid != 0:
+            return []
+        files = [
+            self.known_vendors_file,
+            self.ignored_vendors_file,
+            self.log_file,
+            self.export.spool_file,
+        ]
+        dirs = sorted({p.parent for p in files})
+        problems: list[str] = []
+        for path in [*dirs, *files]:
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            issues = []
+            if stat.S_ISLNK(st.st_mode):
+                issues.append("is a symlink")
+            if st.st_uid != 0:
+                issues.append(f"is owned by uid {st.st_uid}, not root")
+            if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+                issues.append("is group/other-writable")
+            if issues:
+                problems.append(f"{path} {' and '.join(issues)}")
+        return problems
 
     def ensure_dirs(self):
         self.log_file.parent.mkdir(parents=True, exist_ok=True)

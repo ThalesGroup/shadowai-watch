@@ -150,6 +150,7 @@ def _read_api_key_file(path: str) -> str:
 @click.option("--dashboard-no-tls-verify", is_flag=True, help="Disable TLS verification for dashboard endpoint")
 @click.option("--heartbeat-interval", type=float, default=None, help="Seconds between dashboard heartbeats (0 disables). Default 30s or SHADOWAI_WATCH_HEARTBEAT_INTERVAL.")
 @click.option("--no-terminal", is_flag=True, help="Suppress colored per-event terminal output")
+@click.option("--allow-broad-ignore", is_flag=True, help="Apply ignore patterns that match half or more of the known AI-vendor domains (skipped by default).")
 @click.pass_context
 def watch(ctx, mode, interval, dns_interval, watch_depth,
           export_url, export_api_key, api_key_file, insecure_http,
@@ -157,7 +158,7 @@ def watch(ctx, mode, interval, dns_interval, watch_depth,
           export_no_tls_verify, export_file,
           dashboard_host, dashboard_url, dashboard_api_key, dashboard_no_tls_verify,
           heartbeat_interval,
-          no_terminal):
+          no_terminal, allow_broad_ignore):
     """Start discovery and monitoring (main mode).
 
     Events always append to the local audit log (~/.shadowai_watch/audit.jsonl by
@@ -208,6 +209,19 @@ def watch(ctx, mode, interval, dns_interval, watch_depth,
     _check_cleartext_token(
         config.export.endpoint_url, config.export.api_key, insecure_http
     )
+    config.allow_broad_ignore = allow_broad_ignore
+
+    trust_problems = config.state_trust_warnings()
+    if trust_problems:
+        click.echo(
+            "WARNING: running as root, but state that controls what is "
+            "monitored is writable by a non-root user, who could change or "
+            "suppress what gets recorded:\n"
+            + "\n".join(f"  - {safe_text(p)}" for p in trust_problems)
+            + "\n  Use a root-owned state directory (e.g. run sudo without "
+            "preserving HOME).",
+            err=True,
+        )
 
     from shadowai_watch.monitoring.orchestrator import MonitorOrchestrator
     from shadowai_watch.discovery.ebpf_connect import EbpfConnectProbe
@@ -634,13 +648,21 @@ def ignore_list(ctx, fmt):
 
 @ignore.command("add")
 @click.argument("domain")
+@click.option("--allow-broad-ignore", is_flag=True, help="Allow a pattern that matches half or more of the known AI-vendor domains. `watch` also needs --allow-broad-ignore to apply it.")
 @click.pass_context
-def ignore_add(ctx, domain):
+def ignore_add(ctx, domain, allow_broad_ignore):
     """Add an ignored vendor by DOMAIN pattern."""
     from shadowai_watch.discovery.vendors import IgnoredVendor
     store = _vendor_store(ctx)
+    matched, total = store.ignore_coverage(domain)
+    if store.is_broad_ignore(domain) and not allow_broad_ignore:
+        raise click.UsageError(
+            f"pattern {safe_text(domain)!r} matches {matched} of {total} known "
+            f"AI-vendor domains and would blind discovery. Use a narrower "
+            f"pattern, or pass --allow-broad-ignore."
+        )
     store.add_ignored(IgnoredVendor(domain_pattern=domain))
-    click.echo(f"Added ignored vendor: {domain}")
+    click.echo(f"Added ignored vendor: {safe_text(domain)}")
 
 
 @ignore.command("remove")

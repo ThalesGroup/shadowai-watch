@@ -41,6 +41,12 @@ from typing import Any, TextIO
 
 log = logging.getLogger(__name__)
 
+# T3: an ignore pattern matching at least this share of the known AI-vendor
+# domains is "broad". One "*" line would otherwise silently blind every
+# discovery backend, so broad patterns are not applied unless the operator
+# passes --allow-broad-ignore.
+BROAD_IGNORE_FRACTION = 0.5
+
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -117,14 +123,20 @@ class VendorStore:
         ignored_path: Path,
         seed_known: dict[str, list[str]] | None = None,
         seed_local: list[tuple[str, tuple[int, ...]]] | None = None,
+        allow_broad_ignore: bool = False,
     ):
         self._known_path = known_path
         self._ignored_path = ignored_path
         self._seed_known = seed_known or {}
         self._seed_local = seed_local or []
+        self._allow_broad_ignore = allow_broad_ignore
         self._lock = threading.Lock()
         self._known: list[KnownVendor] = []
         self._ignored: list[IgnoredVendor] = []
+        # Patterns actually applied by is_ignored(), and broad ones held back.
+        self._active_ignored: list[IgnoredVendor] = []
+        self._rejected_broad: list[tuple[str, int, int]] = []
+        self._suppressed: dict[str, int] = {}
         self._loaded = False
 
     def load(self) -> None:
@@ -139,7 +151,60 @@ class VendorStore:
                 self._seed_known_unlocked()
             self._known = list(_read_jsonl(self._known_path, KnownVendor))
             self._ignored = list(_read_jsonl(self._ignored_path, IgnoredVendor))
+            self._refresh_active_ignored_unlocked()
             self._loaded = True
+
+    # -- broad-ignore guard (T3) ---------------------------------------------
+
+    def _catalog_domains_unlocked(self) -> list[str]:
+        return [
+            v.domain_pattern for v in self._known
+            if v.domain_pattern is not None and not v.local
+        ]
+
+    def _coverage_unlocked(self, pattern: str) -> tuple[int, int]:
+        catalog = self._catalog_domains_unlocked()
+        matched = sum(1 for d in catalog if fnmatch.fnmatchcase(d, pattern))
+        return matched, len(catalog)
+
+    def ignore_coverage(self, pattern: str) -> tuple[int, int]:
+        """(known AI-vendor domains matched by `pattern`, catalog size)."""
+        with self._lock:
+            return self._coverage_unlocked(pattern)
+
+    def is_broad_ignore(self, pattern: str) -> bool:
+        matched, total = self.ignore_coverage(pattern)
+        return total > 0 and matched / total >= BROAD_IGNORE_FRACTION
+
+    def _refresh_active_ignored_unlocked(self) -> None:
+        active: list[IgnoredVendor] = []
+        rejected: list[tuple[str, int, int]] = []
+        for v in self._ignored:
+            matched, total = self._coverage_unlocked(v.domain_pattern)
+            broad = total > 0 and matched / total >= BROAD_IGNORE_FRACTION
+            if broad and not self._allow_broad_ignore:
+                rejected.append((v.domain_pattern, matched, total))
+            else:
+                active.append(v)
+        self._active_ignored = active
+        self._rejected_broad = rejected
+        for pattern, matched, total in rejected:
+            log.warning(
+                "Not applying broad ignore pattern %r from %s: it matches %d of "
+                "%d known AI-vendor domains (pass --allow-broad-ignore to "
+                "apply it)", pattern, self._ignored_path, matched, total,
+            )
+
+    def rejected_broad_ignores(self) -> list[tuple[str, int, int]]:
+        """Broad patterns present in the ignore list but not applied."""
+        with self._lock:
+            return list(self._rejected_broad)
+
+    def pop_suppressed_counts(self) -> dict[str, int]:
+        """Return and reset {pattern: matches} since the last call."""
+        with self._lock:
+            counts, self._suppressed = self._suppressed, {}
+            return counts
 
     def _seed_known_unlocked(self) -> None:
         for provider, domains in self._seed_known.items():
@@ -177,7 +242,13 @@ class VendorStore:
 
     def is_ignored(self, domain: str) -> bool:
         with self._lock:
-            return any(v.matches(domain) for v in self._ignored)
+            for v in self._active_ignored:
+                if v.matches(domain):
+                    self._suppressed[v.domain_pattern] = (
+                        self._suppressed.get(v.domain_pattern, 0) + 1
+                    )
+                    return True
+            return False
 
     def list_known(self) -> list[KnownVendor]:
         with self._lock:
@@ -191,11 +262,13 @@ class VendorStore:
         with self._lock:
             self._known.append(vendor)
             _append_jsonl(self._known_path, vendor.to_dict())
+            self._refresh_active_ignored_unlocked()
 
     def add_ignored(self, vendor: IgnoredVendor) -> None:
         with self._lock:
             self._ignored.append(vendor)
             _append_jsonl(self._ignored_path, vendor.to_dict())
+            self._refresh_active_ignored_unlocked()
 
     def remove_known(self, name: str) -> int:
         with self._lock:
@@ -203,6 +276,7 @@ class VendorStore:
             self._known = [v for v in self._known if v.name != name]
             if len(self._known) != before:
                 _rewrite_jsonl(self._known_path, (v.to_dict() for v in self._known))
+                self._refresh_active_ignored_unlocked()
             return before - len(self._known)
 
     def remove_ignored(self, domain_pattern: str) -> int:
@@ -215,6 +289,7 @@ class VendorStore:
                 _rewrite_jsonl(
                     self._ignored_path, (v.to_dict() for v in self._ignored)
                 )
+                self._refresh_active_ignored_unlocked()
             return before - len(self._ignored)
 
     def export(self, out: TextIO) -> None:
@@ -254,6 +329,7 @@ class VendorStore:
                 added_ignored = new_ignored
             _rewrite_jsonl(self._known_path, (v.to_dict() for v in self._known))
             _rewrite_jsonl(self._ignored_path, (v.to_dict() for v in self._ignored))
+            self._refresh_active_ignored_unlocked()
         return (len(added_known), len(added_ignored))
 
 

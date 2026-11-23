@@ -938,3 +938,28 @@ class TestExitedPidPruning:
         orch._prune_exited_pids(now=now + orch_mod._PID_EXIT_LINGER)
         assert len(orch._pid_root) <= 3
         orch._event_log.close()
+
+
+
+class TestSuppressedReport:
+    def test_reports_counts_periodically(self, tmp_path, isolated_home,
+                                         fake_runtime, caplog):
+        from shadowai_watch.discovery.vendors import IgnoredVendor
+
+        orch = _bare_orchestrator(tmp_path)
+        orch.vendors.add_ignored(IgnoredVendor(domain_pattern="api.deepseek.com"))
+        for _ in range(4):
+            orch.vendors.is_ignored("api.deepseek.com")
+        start = orch._next_suppressed_report
+        with caplog.at_level("WARNING", logger=orch_mod.__name__):
+            orch._report_suppressed(now=start - 1)  # not due yet
+            assert not caplog.records
+            orch._report_suppressed(now=start)
+        msgs = [r.getMessage() for r in caplog.records]
+        assert len(msgs) == 1
+        assert "suppressed 4 connection(s)" in msgs[0]
+        assert "'api.deepseek.com': 4" in msgs[0]
+        caplog.clear()
+        with caplog.at_level("WARNING", logger=orch_mod.__name__):
+            orch._report_suppressed(now=start + 10_000)  # nothing new
+        assert not caplog.records

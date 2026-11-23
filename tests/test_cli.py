@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -550,3 +551,67 @@ class TestApiKeyAndTransport:
                                       "--api-key", "k", "--from-log",
                                       str(home / "missing.jsonl")])
         assert "--api-key puts the API key on the command line" in r.output
+
+
+
+class TestIgnoreBroadGuard:
+    def test_broad_pattern_refused(self, home):
+        r = CliRunner().invoke(main, ["ignore", "add", "*"])
+        assert r.exit_code == 2
+        assert "would blind discovery" in r.output
+        r = _run(["ignore", "list", "--format", "json"])
+        assert r.output.strip() == ""
+
+    def test_broad_pattern_with_flag(self, home):
+        r = _run(["ignore", "add", "*", "--allow-broad-ignore"])
+        assert r.exit_code == 0 and "Added ignored vendor: *" in r.output
+
+    def test_narrow_pattern_ok(self, home):
+        r = _run(["ignore", "add", "telemetry.example"])
+        assert r.exit_code == 0
+
+    def test_watch_flag_reaches_config(self, home, stop_before_monitoring):
+        _watch(["--allow-broad-ignore"])
+        assert stop_before_monitoring["config"].allow_broad_ignore is True
+        _watch([])
+        assert stop_before_monitoring["config"].allow_broad_ignore is False
+
+
+class TestStateTrustWarning:
+    def test_no_warning_when_not_root(self, home):
+        cfg = ShadowAIWatchConfig()
+        assert cfg.state_trust_warnings(euid=1000) == []
+
+    def test_root_with_user_owned_state_warns(self, home):
+        cfg = ShadowAIWatchConfig()
+        cfg.ensure_dirs()
+        cfg.ignored_vendors_file.write_text("")
+        cfg.ignored_vendors_file.chmod(0o666)
+        problems = cfg.state_trust_warnings(euid=0)
+        if os.geteuid() == 0:  # pragma: no cover - CI as root owns the files
+            assert any("group/other-writable" in p for p in problems)
+        else:
+            assert any(str(cfg.log_file.parent) in p and "not root" in p
+                       for p in problems)
+            assert any(str(cfg.ignored_vendors_file) in p
+                       and "group/other-writable" in p for p in problems)
+
+    def test_symlinked_state_file_flagged(self, home, tmp_path):
+        cfg = ShadowAIWatchConfig()
+        cfg.ensure_dirs()
+        target = tmp_path / "elsewhere.jsonl"
+        target.write_text("")
+        cfg.known_vendors_file.symlink_to(target)
+        problems = cfg.state_trust_warnings(euid=0)
+        assert any(str(cfg.known_vendors_file) in p and "symlink" in p
+                   for p in problems)
+
+    def test_watch_prints_trust_warning_as_root(self, home, monkeypatch,
+                                                stop_before_monitoring):
+        monkeypatch.setattr(
+            ShadowAIWatchConfig, "state_trust_warnings",
+            lambda self, euid=None: ["/home/u/.shadowai_watch is owned by uid 1000, not root"],
+        )
+        r = _watch([])
+        assert "running as root, but state that controls what is monitored" in r.output
+        assert "owned by uid 1000" in r.output

@@ -54,6 +54,8 @@ _PID_EXIT_LINGER = 30.0
 # How often to look for exited pids in /proc (covers objects without
 # handle_exit and pids whose exit event was lost).
 _PID_SWEEP_INTERVAL = 10.0
+# T3: how often to report connections suppressed by the ignore list.
+_SUPPRESSED_REPORT_INTERVAL = 60.0
 
 
 def _pid_alive(pid: int) -> bool:
@@ -124,6 +126,7 @@ class MonitorOrchestrator:
             ignored_path=config.ignored_vendors_file,
             seed_known=config.provider_domains,
             seed_local=config.local_runtimes,
+            allow_broad_ignore=config.allow_broad_ignore,
         )
         self._vendors.load()
 
@@ -224,6 +227,7 @@ class MonitorOrchestrator:
         # pid -> monotonic time its exit was first noticed (B4 pruning).
         self._pid_exited: dict[int, float] = {}
         self._next_pid_sweep = 0.0
+        self._next_suppressed_report = time.monotonic() + _SUPPRESSED_REPORT_INTERVAL
         self._stop = threading.Event()
         self._privileges = Privileges.detect()
         self._ebpf_execve: EbpfExecveProbe | None = None
@@ -392,6 +396,7 @@ class MonitorOrchestrator:
             self._monitor_agents,
             self._check_agent_exits,
             self._prune_exited_pids,
+            self._report_suppressed,
         )
         while not self._stop.is_set():
             t0 = time.monotonic()
@@ -690,6 +695,23 @@ class MonitorOrchestrator:
         with self._scanner_lock:
             if pid in self._pid_root:
                 self._pid_exited.setdefault(pid, time.monotonic())
+
+    def _report_suppressed(self, now: float | None = None) -> None:
+        """T3: periodically say how much the ignore list suppressed, so a
+        planted or overly broad pattern is visible (stderr/log only; no new
+        event type, which the dashboard would reject)."""
+        now = time.monotonic() if now is None else now
+        if now < self._next_suppressed_report:
+            return
+        self._next_suppressed_report = now + _SUPPRESSED_REPORT_INTERVAL
+        counts = self._vendors.pop_suppressed_counts()
+        if not counts:
+            return
+        detail = ", ".join(f"{p!r}: {n}" for p, n in sorted(counts.items()))
+        log.warning(
+            "Ignore list suppressed %d connection(s) in the last %ds (%s)",
+            sum(counts.values()), int(_SUPPRESSED_REPORT_INTERVAL), detail,
+        )
 
     def _prune_exited_pids(self, now: float | None = None) -> None:
         """Forget tracked non-root pids that exited over _PID_EXIT_LINGER ago.
