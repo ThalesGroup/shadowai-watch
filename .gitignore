@@ -13,4 +13,5 @@ build/
 # NOTE: bpf/ci/vmlinux.h is intentionally NOT ignored — it's a committed
 # fixture so the compile-bpf CI job needs no bpftool (see .github/workflows).
 bpf/vmlinux.h
+bpf/.build/
 bpf/*.bpf.o.tmp

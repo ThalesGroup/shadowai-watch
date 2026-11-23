@@ -97,6 +97,12 @@ make bpf                                              # runs bpf/build.sh
 git add bpf/ shadowai_watch/bpf_obj/
 ```
 
+`bpf/build.sh` generates `vmlinux.h` from the running kernel's BTF. If that
+header does not compile with your clang (very new kernels can emit
+constructs older clang rejects), it says so and falls back to the committed
+`bpf/ci/vmlinux.h`, the same input CI uses. Pick the header explicitly with
+`make bpf VMLINUX=kernel|ci|/path/to/vmlinux.h` (or `bpf/build.sh --vmlinux …`).
+
 Commit the sources, objects and `build_manifest.txt` together. `make verify`,
 CI and the pre-push hook fail when a source changed without a rebuild.
 Keep each event struct in sync with its Python decoder (the struct comment
