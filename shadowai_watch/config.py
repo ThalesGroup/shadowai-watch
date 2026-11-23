@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import os
+import pathlib
 import stat
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -97,6 +98,24 @@ LOCAL_LLM_RUNTIMES: list[tuple[str, tuple[int, ...]]] = [
 ]
 
 
+# Indirection so tests can model root-owned / sticky directories.
+_lstat = os.lstat
+_stat = os.stat
+_realpath = os.path.realpath
+
+
+def _owner_mode_issues(st: os.stat_result, *, allow_root_sticky: bool) -> list[str]:
+    """Ownership/permission problems for a state path when running as root."""
+    issues = []
+    if st.st_uid != 0:
+        issues.append(f"is owned by uid {st.st_uid}, not root")
+    if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        sticky_root = st.st_uid == 0 and st.st_mode & stat.S_ISVTX
+        if not (allow_root_sticky and sticky_root):
+            issues.append("is group/other-writable")
+    return issues
+
+
 @dataclass
 class ShadowAIWatchConfig:
     mode: str = "auto"  # auto, polling, sni, ebpf, all
@@ -127,7 +146,13 @@ class ShadowAIWatchConfig:
         The vendor lists decide what is monitored and the audit log is the
         record. Under `sudo -E` they live in the invoking user's home, so that
         user (or anything running as them, such as the agent being watched)
-        can edit them. Advisory only: nothing is refused.
+        can edit them, or rename a root-owned state directory out of the way
+        and plant their own. So, like sshd's StrictModes, every directory from
+        the state directory up to / must be root-owned and not group/other-
+        writable; a group/other-writable directory is accepted only when it
+        is sticky AND root-owned (e.g. /tmp). Symlinks on the way that a
+        non-root user owns are flagged, and the resolved path is what gets
+        walked. Advisory only: nothing is refused.
         """
         if euid is None:
             euid = os.geteuid() if hasattr(os, "geteuid") else -1
@@ -141,20 +166,41 @@ class ShadowAIWatchConfig:
         ]
         dirs = sorted({p.parent for p in files})
         problems: list[str] = []
-        for path in [*dirs, *files]:
+        reported: set[str] = set()
+
+        def add(path, issues, note=""):
+            key = str(path)
+            if issues and key not in reported:
+                reported.add(key)
+                problems.append(f"{path}{note} {' and '.join(issues)}")
+
+        for f in files:                      # the state files themselves
             try:
-                st = os.lstat(path)
+                st = _lstat(f)
             except OSError:
                 continue
-            issues = []
-            if stat.S_ISLNK(st.st_mode):
-                issues.append("is a symlink")
-            if st.st_uid != 0:
-                issues.append(f"is owned by uid {st.st_uid}, not root")
-            if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-                issues.append("is group/other-writable")
-            if issues:
-                problems.append(f"{path} {' and '.join(issues)}")
+            issues = ["is a symlink"] if stat.S_ISLNK(st.st_mode) else []
+            add(f, issues + _owner_mode_issues(st, allow_root_sticky=False))
+
+        for d in dirs:
+            # Literal path: symlinks a non-root user owns (they can repoint them).
+            for a in [d, *d.parents]:
+                try:
+                    st = _lstat(a)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(st.st_mode) and st.st_uid != 0:
+                    add(a, [f"is a symlink owned by uid {st.st_uid}"],
+                        "" if a == d else " (parent of the state directory)")
+            # Resolved path, every directory up to /.
+            real = pathlib.Path(_realpath(d))
+            for a in [real, *real.parents]:
+                try:
+                    st = _stat(a)
+                except OSError:
+                    continue
+                add(a, _owner_mode_issues(st, allow_root_sticky=True),
+                    "" if a == real else " (parent of the state directory)")
         return problems
 
     def ensure_dirs(self):
