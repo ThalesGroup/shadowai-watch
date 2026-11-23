@@ -254,7 +254,7 @@ def watch(ctx, mode, interval, dns_interval, watch_depth,
             click.echo(
                 "ERROR: --mode {} requested SNI backend, but CAP_NET_RAW is not available.\n"
                 "  Fix one of:\n"
-                "    sudo -E python3 -m shadowai_watch watch --mode {}\n"
+                "    sudo shadowai-watch watch --mode {}\n"
                 "    sudo setcap cap_net_raw=eip $(readlink -f $(which python3))\n"
                 "  Then re-run.".format(config.mode, config.mode),
                 err=True,

@@ -334,7 +334,7 @@ class MonitorOrchestrator:
                 "fast 4xx replies) can fall entirely between polls and be missed.\n"
                 "      For guaranteed capture of every connection, enable a kernel-side backend:\n"
                 "        sudo setcap cap_net_raw=eip $(readlink -f $(which python3))  # SNI backend\n"
-                "        sudo -E python3 -m shadowai_watch watch --mode ebpf             # eBPF backend (CO-RE; needs libbpf1)\n"
+                "        sudo shadowai-watch watch --mode ebpf                           # eBPF backend (CO-RE; needs libbpf1)\n"
                 "      COMMAND events only fire when an agent SPAWNS A CHILD PROCESS. "
                 "Agents that make HTTP calls inline (e.g. via requests/openai SDKs) emit none."
             )
