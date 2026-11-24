@@ -17,6 +17,8 @@ from __future__ import annotations
 import logging
 import os
 import socket
+import time
+from collections import OrderedDict
 
 from shadowai_watch.models import AuditEvent, EventType, ProcessInfo
 from shadowai_watch.util.proc_net import get_all_connections, ConnectionInfo
@@ -25,14 +27,42 @@ log = logging.getLogger(__name__)
 
 _PROC_ERRORS = (FileNotFoundError, ProcessLookupError, PermissionError, OSError)
 
+# Bounds for per-agent state (sw-39). Both caches used to grow for the whole
+# life of an agent: one _seen entry per (child pid, ip, port) and one DNS entry
+# per remote IP, so a long-running browser agent leaked a few MB per day.
+DEFAULT_SEEN_MAX = 4096
+DEFAULT_RDNS_MAX = 4096
+DEFAULT_RDNS_TTL = 3600.0
+
 
 class NetworkMonitor:
     """Monitors ongoing network connections from tracked process trees."""
 
-    def __init__(self):
-        self._dns_cache: dict[str, str] = {}
-        # Track seen connections as (pid, remote_ip, remote_port) to avoid re-emitting
-        self._seen: set[tuple[int, str, int]] = set()
+    def __init__(
+        self,
+        *,
+        seen_max: int = DEFAULT_SEEN_MAX,
+        rdns_max: int = DEFAULT_RDNS_MAX,
+        rdns_ttl: float = DEFAULT_RDNS_TTL,
+        clock=time.monotonic,
+    ):
+        """
+        `_seen` is an LRU of (pid, remote_ip, remote_port) already reported,
+        capped at `seen_max`. Every scan that still sees a connection refreshes
+        it, so a live connection is only evicted if `seen_max` OTHER connections
+        were seen more recently. Edge case: once evicted, a connection that is
+        still open is reported once more (the audit log's own deduplicator
+        usually suppresses that as well).
+
+        `_dns_cache` is an LRU of ip -> (reverse-DNS name, resolved_at), capped
+        at `rdns_max`; entries older than `rdns_ttl` seconds are resolved again.
+        """
+        self._seen_max = max(1, seen_max)
+        self._rdns_max = max(1, rdns_max)
+        self._rdns_ttl = rdns_ttl
+        self._clock = clock
+        self._dns_cache: "OrderedDict[str, tuple[str, float]]" = OrderedDict()
+        self._seen: "OrderedDict[tuple[int, str, int], None]" = OrderedDict()
 
     def scan(self, agent_pid: int, agent_start_time: int, tree_pids: set[int]) -> list[AuditEvent]:
         """Scan for network connections from any process in the tree."""
@@ -68,8 +98,11 @@ class NetworkMonitor:
             conn_key = (owning_pid, conn.remote_ip, conn.remote_port)
 
             if conn_key in self._seen:
+                self._seen.move_to_end(conn_key)   # still open: keep it fresh
                 continue
-            self._seen.add(conn_key)
+            self._seen[conn_key] = None
+            if len(self._seen) > self._seen_max:
+                self._seen.popitem(last=False)     # least recently seen
 
             hostname = self._reverse_dns(conn.remote_ip)
 
@@ -93,16 +126,21 @@ class NetworkMonitor:
         return events
 
     def _reverse_dns(self, ip: str) -> str:
-        if ip in self._dns_cache:
-            return self._dns_cache[ip]
+        now = self._clock()
+        hit = self._dns_cache.get(ip)
+        if hit is not None and now - hit[1] < self._rdns_ttl:
+            self._dns_cache.move_to_end(ip)
+            return hit[0]
         try:
             hostname = socket.gethostbyaddr(ip)[0]
         except (socket.herror, socket.gaierror, OSError):
             hostname = ip
-        self._dns_cache[ip] = hostname
+        self._dns_cache[ip] = (hostname, now)
+        self._dns_cache.move_to_end(ip)
+        while len(self._dns_cache) > self._rdns_max:
+            self._dns_cache.popitem(last=False)
         return hostname
 
     def forget_agent(self, tree_pids: set[int]):
-        self._seen = {
-            (pid, ip, port) for pid, ip, port in self._seen if pid not in tree_pids
-        }
+        for key in [k for k in self._seen if k[0] in tree_pids]:
+            del self._seen[key]

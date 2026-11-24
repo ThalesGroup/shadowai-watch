@@ -94,7 +94,11 @@ class AgentState:
         self.tree = ProcessTree(agent.root)
         self.command_monitor = CommandMonitor(self.tree)
         self.inotify = InotifyWatcher()
-        self.network_monitor = NetworkMonitor()
+        self.network_monitor = NetworkMonitor(
+            seen_max=config.net_seen_max,
+            rdns_max=config.rdns_cache_max,
+            rdns_ttl=config.rdns_cache_ttl,
+        )
         self.grace_deadline: float | None = None
 
         if agent.root.cwd:

@@ -139,6 +139,11 @@ class ShadowAIWatchConfig:
     export: ExportConfig = field(default_factory=ExportConfig)
     # T3: apply ignore patterns that match >= half the known AI vendors.
     allow_broad_ignore: bool = False
+    # Per-agent NetworkMonitor bounds (sw-39): already-reported connections
+    # (LRU) and reverse-DNS cache (LRU + TTL in seconds).
+    net_seen_max: int = 4096
+    rdns_cache_max: int = 4096
+    rdns_cache_ttl: float = 3600.0
 
     def state_trust_warnings(self, euid: int | None = None) -> list[str]:
         """T2: when running as root, list state paths a non-root user controls.
