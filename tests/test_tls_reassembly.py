@@ -28,7 +28,7 @@ from shadowai_watch.discovery.tls_reassembly import (
 )
 from tests.test_tls_dns_parsers import _build_client_hello, _pq_tail_exts
 
-KEY = ("10.0.0.1", 51234, "1.2.3.4", 443)
+KEY = ("192.0.2.10", 51234, "1.2.3.4", 443)
 ISN = 1_000_000
 
 
@@ -121,7 +121,7 @@ class TestReassembly:
         r = ClientHelloReassembler(timeout=2.0, clock=clock)
         r.start(KEY, ISN, hello[:1400])
         clock.t += 3
-        other = ("10.0.0.1", 40000, "1.2.3.4", 443)
+        other = ("192.0.2.10", 40000, "1.2.3.4", 443)
         r.start(other, 5, hello[:1400])          # any call sweeps stale flows
         assert not r.has_flow(KEY) and r.has_flow(other)
 
@@ -129,16 +129,16 @@ class TestReassembly:
         hello = _pq_hello_sni_last()
         r = ClientHelloReassembler(max_flows=8, max_bytes=4096)
         for port in range(1000, 1100):
-            r.start(("10.0.0.1", port, "1.2.3.4", 443), ISN, hello[:1400])
+            r.start(("192.0.2.10", port, "1.2.3.4", 443), ISN, hello[:1400])
         assert r.flow_count == 8
         assert r.stats["evicted"] == 92
         assert r.buffered_bytes <= 8 * 4096
-        assert not r.has_flow(("10.0.0.1", 1000, "1.2.3.4", 443))
-        assert r.has_flow(("10.0.0.1", 1099, "1.2.3.4", 443))
+        assert not r.has_flow(("192.0.2.10", 1000, "1.2.3.4", 443))
+        assert r.has_flow(("192.0.2.10", 1099, "1.2.3.4", 443))
         # The abandoned-key list is bounded too (2 x max_flows), newest kept.
         abandoned = r.pop_abandoned()
         assert len(abandoned) == 16
-        assert abandoned[-1] == ("10.0.0.1", 1091, "1.2.3.4", 443)
+        assert abandoned[-1] == ("192.0.2.10", 1091, "1.2.3.4", 443)
 
     def test_byte_cap_truncates_oversized_declared_length(self):
         hello = _pq_hello_sni_last()
@@ -194,7 +194,7 @@ class TestSnifferIntegration:
 
         eth = b"\xff" * 6 + b"\x00" * 6 + b"\x08\x00"
         ip = struct.pack(">BBHHHBBH4s4s", 0x45, 0, 40 + len(payload), 0, 0, 64, 6, 0,
-                         socket.inet_aton("10.0.0.1"), socket.inet_aton("1.2.3.4"))
+                         socket.inet_aton("192.0.2.10"), socket.inet_aton("1.2.3.4"))
         tcp = struct.pack(">HHIIBBHHH", src_port, 443, seq, 0, 5 << 4, flags, 0, 0, 0)
         return eth + ip + tcp + payload
 
@@ -215,14 +215,14 @@ class TestSnifferIntegration:
         s._handle_packet(self._tcp(51234, ISN, 0x18, hello[:1400]))
         assert s.connects == []                     # buffered, no early guess
         s._handle_packet(self._tcp(51234, ISN + 1400, 0x18, hello[1400:]))
-        assert s.connects == [("10.0.0.1", 51234, "1.2.3.4", "api.anthropic.com")]
+        assert s.connects == [("192.0.2.10", 51234, "1.2.3.4", "api.anthropic.com")]
         assert s._reasm.flow_count == 0
 
     def test_single_segment_hello_still_immediate(self, tmp_path):
         s = self._sniffer(tmp_path)
         hello = _build_client_hello(b"api.openai.com")
         s._handle_packet(self._tcp(40000, ISN, 0x18, hello))
-        assert s.connects == [("10.0.0.1", 40000, "1.2.3.4", "api.openai.com")]
+        assert s.connects == [("192.0.2.10", 40000, "1.2.3.4", "api.openai.com")]
         assert s._reasm.flow_count == 0
 
     def test_abandoned_flow_falls_back_to_dns_cache(self, tmp_path):
@@ -232,4 +232,4 @@ class TestSnifferIntegration:
         s._handle_packet(self._tcp(51234, ISN, 0x18, hello[:1400]))
         assert s.connects == []
         s._handle_packet(self._tcp(51234, ISN + 1400, TCP_RST, b""))  # never completes
-        assert s.connects == [("10.0.0.1", 51234, "1.2.3.4", "api.anthropic.com")]
+        assert s.connects == [("192.0.2.10", 51234, "1.2.3.4", "api.anthropic.com")]

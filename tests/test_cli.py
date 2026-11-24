@@ -531,7 +531,7 @@ class TestApiKeyAndTransport:
         ("http://127.0.0.1:8000/x", "k", False),       # loopback
         ("http://localhost:8000/x", "k", False),
         ("http://[::1]:8000/x", "k", False),
-        ("http://10.0.0.5:8000/x", "k", True),
+        ("http://192.0.2.5:8000/x", "k", True),       # non-loopback host
         ("HTTP://d.example.com/x", "k", True),
     ])
     def test_check_cleartext_token_matrix(self, url, key, warned, capsys):
