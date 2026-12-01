@@ -40,8 +40,17 @@ def parse_client_hello(payload: bytes) -> str | None:
     """Return the SNI hostname from a TLS ClientHello, or None if absent.
 
     `payload` is the TCP payload of a packet whose first byte is the TLS
-    record type. Returns None on any truncation, wrong record type, or
-    missing server_name extension.
+    record type. Returns None on wrong record type, a missing server_name
+    extension, or truncation before server_name is complete.
+
+    The record, handshake and extension lengths are the *declared* lengths.
+    A large ClientHello (e.g. one with an X25519MLKEM768 key share, about
+    1.2 KB) spans several TCP segments, so only the first segment is seen
+    here. The extensions that are present are walked and SNI is returned as
+    soon as the server_name extension is complete; server_name normally
+    precedes key_share. A later, cut-off extension does not invalidate it.
+    (Full TCP reassembly is not done, so a client that puts server_name after
+    a large extension that is cut off is still missed.)
     """
     try:
         if len(payload) < 5 or payload[0] != TLS_RECORD_HANDSHAKE:
@@ -77,17 +86,16 @@ def parse_client_hello(payload: bytes) -> str | None:
         if off + 2 > len(hs):
             return None
 
-        # extensions
+        # extensions: walk what was captured, up to the declared length
         ext_total = struct.unpack(">H", hs[off:off + 2])[0]
         off += 2
-        end = off + ext_total
-        if end > len(hs):
-            return None
+        end = min(off + ext_total, len(hs))
 
         while off + 4 <= end:
             ext_type, ext_len = struct.unpack(">HH", hs[off:off + 4])
             off += 4
             if off + ext_len > end:
+                # This extension is cut off; nothing after it can be read.
                 return None
             if ext_type == EXTENSION_SERVER_NAME:
                 return _parse_sni_extension(hs[off:off + ext_len])

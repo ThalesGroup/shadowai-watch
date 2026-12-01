@@ -13,13 +13,14 @@
 # limitations under the License.
 
 import json
+import os
 from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
 
 from shadowai_watch.cli import main
-from shadowai_watch.config import LLM_PROVIDER_DOMAINS
+from shadowai_watch.config import LLM_PROVIDER_DOMAINS, ShadowAIWatchConfig
 from shadowai_watch.models import ProcessInfo
 
 
@@ -380,3 +381,237 @@ class TestMainFlags:
         result = _run(["--log-file", str(custom_log), "log"])
         assert result.exit_code == 0
         assert str(custom_log) in result.output
+
+
+class TestLogTableEscapes:
+    """S4: `log --format table` must not pass agent-controlled escape
+    sequences to the terminal; JSON output stays byte-identical."""
+
+    def _seed(self, path: Path, entries):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w") as f:
+            for entry in entries:
+                f.write(json.dumps(entry) + "\n")
+
+    ENTRIES = [
+        {"event": {"event_type": "command_executed", "agent_pid": 1,
+                   "timestamp": "2026-01-01T00:00:00.000Z",
+                   "process_cmdline": ["sh", "-c", "\x1b]52;c;cHduZWQ=\x07\x1b[2J"]}},
+        {"event": {"event_type": "file_accessed", "agent_pid": 1,
+                   "timestamp": "2026-01-01T00:00:00.000Z",
+                   "operation": "open_read", "path": "/x\rFAKE"}},
+        {"event": {"event_type": "network_connection", "agent_pid": 1,
+                   "timestamp": "2026-01-01T00:00:00.000Z",
+                   "remote_hostname": "h\x9b2J", "remote_port": 443}},
+        {"event": {"event_type": "agent_discovered\x1b[2J", "agent_pid": "1\x07",
+                   "timestamp": "2026\r"}},
+    ]
+
+    def test_table_output_has_no_raw_controls(self, home):
+        log_path = home / "audit.jsonl"
+        self._seed(log_path, self.ENTRIES)
+        result = _run(["--log-file", str(log_path), "log", "--format", "table"])
+        assert result.exit_code == 0
+        body = result.output.replace("\n", "")
+        assert not any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F for c in body), repr(result.output)
+        assert "\\x1b]52;c;cHduZWQ=\\x07\\x1b[2J" in result.output
+        assert "/x\\x0dFAKE" in result.output
+        assert "h\\x9b2J" in result.output
+        assert len(result.output.strip().split("\n")) == len(self.ENTRIES)
+
+    def test_json_output_unchanged(self, home):
+        log_path = home / "audit.jsonl"
+        self._seed(log_path, self.ENTRIES)
+        result = _run(["--log-file", str(log_path), "log", "--format", "json"])
+        assert result.exit_code == 0
+        assert result.output == "".join(json.dumps(e) + "\n" for e in self.ENTRIES)
+
+
+# --- S5: API key handling and cleartext transport ---------------------------
+
+
+class _StopWatch(Exception):
+    """Raised from a stub to end `watch` right after option handling."""
+
+
+@pytest.fixture
+def stop_before_monitoring(monkeypatch):
+    """Capture the final config and stop `watch` before any backend starts."""
+    from shadowai_watch.util import privileges
+
+    seen = {}
+
+    def _detect(cls):
+        raise _StopWatch()
+
+    monkeypatch.setattr(privileges.Privileges, "detect", classmethod(_detect))
+    orig = ShadowAIWatchConfig.__init__
+
+    def _capture(self, *a, **k):
+        orig(self, *a, **k)
+        seen["config"] = self
+
+    monkeypatch.setattr(ShadowAIWatchConfig, "__init__", _capture)
+    return seen
+
+
+def _watch(args):
+    return CliRunner().invoke(main, ["watch", *args])
+
+
+class TestApiKeyAndTransport:
+    def test_argv_key_warns_but_still_works(self, home, stop_before_monitoring):
+        r = _watch(["--dashboard-url", "https://dash.example.com/api/ingest/events/batch",
+                    "--dashboard-api-key", "argv-key"])
+        assert isinstance(r.exception, _StopWatch)
+        assert "--dashboard-api-key puts the API key on the command line" in r.output
+        assert stop_before_monitoring["config"].export.api_key == "argv-key"
+        assert "argv-key" not in r.output  # the warning never echoes the key
+
+    def test_export_api_key_argv_warns(self, home, stop_before_monitoring):
+        r = _watch(["--export-url", "https://x.example.com/e", "--export-api-key", "k"])
+        assert "--export-api-key puts the API key on the command line" in r.output
+
+    def test_api_key_file(self, home, tmp_path, stop_before_monitoring):
+        keyfile = tmp_path / "key"
+        keyfile.write_text("file-key\n")
+        keyfile.chmod(0o600)
+        r = _watch(["--dashboard-url", "https://dash.example.com/api/ingest/events/batch",
+                    "--api-key-file", str(keyfile)])
+        assert isinstance(r.exception, _StopWatch)
+        assert stop_before_monitoring["config"].export.api_key == "file-key"
+        assert "WARNING" not in r.output
+        assert "file-key" not in r.output
+
+    def test_api_key_file_world_readable_warns(self, home, tmp_path, stop_before_monitoring):
+        keyfile = tmp_path / "key"
+        keyfile.write_text("file-key\n")
+        keyfile.chmod(0o644)
+        r = _watch(["--dashboard-url", "https://d.example.com/x", "--api-key-file", str(keyfile)])
+        assert "accessible by group/others" in r.output
+
+    def test_api_key_file_empty_is_usage_error(self, home, tmp_path, stop_before_monitoring):
+        keyfile = tmp_path / "key"
+        keyfile.write_text("\n")
+        keyfile.chmod(0o600)
+        r = _watch(["--api-key-file", str(keyfile)])
+        assert r.exit_code == 2 and "is empty" in r.output
+
+    def test_env_key_overridden_by_file(self, home, tmp_path, monkeypatch, stop_before_monitoring):
+        monkeypatch.setenv("SHADOWAI_WATCH_EXPORT_API_KEY", "env-key")
+        keyfile = tmp_path / "key"
+        keyfile.write_text("file-key")
+        keyfile.chmod(0o600)
+        _watch(["--dashboard-url", "https://d.example.com/x", "--api-key-file", str(keyfile)])
+        assert stop_before_monitoring["config"].export.api_key == "file-key"
+
+    def test_cleartext_token_warns_today(self, home, tmp_path, stop_before_monitoring):
+        keyfile = tmp_path / "key"
+        keyfile.write_text("k")
+        keyfile.chmod(0o600)
+        r = _watch(["--dashboard-host", "dashboard.example.com:8000",
+                    "--api-key-file", str(keyfile)])
+        # Q3 open: still allowed (behaviour unchanged), but loudly flagged.
+        assert isinstance(r.exception, _StopWatch)
+        assert "sent in cleartext over http://" in r.output
+        cfg = stop_before_monitoring["config"]
+        assert cfg.export.endpoint_url == "http://dashboard.example.com:8000/api/ingest/events/batch"
+
+    def test_insecure_http_silences_warning(self, home, tmp_path, stop_before_monitoring):
+        keyfile = tmp_path / "key"
+        keyfile.write_text("k")
+        keyfile.chmod(0o600)
+        r = _watch(["--dashboard-host", "dashboard.example.com:8000",
+                    "--api-key-file", str(keyfile), "--insecure-http"])
+        assert "cleartext" not in r.output
+
+    @pytest.mark.parametrize("url, key, warned", [
+        ("https://d.example.com/x", "k", False),
+        ("http://d.example.com/x", "", False),         # no token, nothing to leak
+        ("http://127.0.0.1:8000/x", "k", False),       # loopback
+        ("http://localhost:8000/x", "k", False),
+        ("http://[::1]:8000/x", "k", False),
+        ("http://192.0.2.5:8000/x", "k", True),       # non-loopback host
+        ("HTTP://d.example.com/x", "k", True),
+    ])
+    def test_check_cleartext_token_matrix(self, url, key, warned, capsys):
+        from shadowai_watch.cli import _check_cleartext_token
+        _check_cleartext_token(url, key, insecure_http=False)
+        assert ("cleartext" in capsys.readouterr().err) is warned
+
+    def test_refuse_mode_ready_for_q3(self):
+        import click as _click
+        from shadowai_watch.cli import _check_cleartext_token
+        with pytest.raises(_click.UsageError, match="--insecure-http"):
+            _check_cleartext_token("http://d.example.com/x", "k", False, refuse=True)
+        _check_cleartext_token("http://d.example.com/x", "k", True, refuse=True)
+
+    def test_replay_argv_key_warns(self, home):
+        r = CliRunner().invoke(main, ["export-replay", "--url", "https://d.example.com/x",
+                                      "--api-key", "k", "--from-log",
+                                      str(home / "missing.jsonl")])
+        assert "--api-key puts the API key on the command line" in r.output
+
+
+
+class TestIgnoreBroadGuard:
+    def test_broad_pattern_refused(self, home):
+        r = CliRunner().invoke(main, ["ignore", "add", "*"])
+        assert r.exit_code == 2
+        assert "would blind discovery" in r.output
+        r = _run(["ignore", "list", "--format", "json"])
+        assert r.output.strip() == ""
+
+    def test_broad_pattern_with_flag(self, home):
+        r = _run(["ignore", "add", "*", "--allow-broad-ignore"])
+        assert r.exit_code == 0 and "Added ignored vendor: *" in r.output
+
+    def test_narrow_pattern_ok(self, home):
+        r = _run(["ignore", "add", "telemetry.example"])
+        assert r.exit_code == 0
+
+    def test_watch_flag_reaches_config(self, home, stop_before_monitoring):
+        _watch(["--allow-broad-ignore"])
+        assert stop_before_monitoring["config"].allow_broad_ignore is True
+        _watch([])
+        assert stop_before_monitoring["config"].allow_broad_ignore is False
+
+
+class TestStateTrustWarning:
+    def test_no_warning_when_not_root(self, home):
+        cfg = ShadowAIWatchConfig()
+        assert cfg.state_trust_warnings(euid=1000) == []
+
+    def test_root_with_user_owned_state_warns(self, home):
+        cfg = ShadowAIWatchConfig()
+        cfg.ensure_dirs()
+        cfg.ignored_vendors_file.write_text("")
+        cfg.ignored_vendors_file.chmod(0o666)
+        problems = cfg.state_trust_warnings(euid=0)
+        if os.geteuid() == 0:  # pragma: no cover - CI as root owns the files
+            assert any("group/other-writable" in p for p in problems)
+        else:
+            assert any(str(cfg.log_file.parent) in p and "not root" in p
+                       for p in problems)
+            assert any(str(cfg.ignored_vendors_file) in p
+                       and "group/other-writable" in p for p in problems)
+
+    def test_symlinked_state_file_flagged(self, home, tmp_path):
+        cfg = ShadowAIWatchConfig()
+        cfg.ensure_dirs()
+        target = tmp_path / "elsewhere.jsonl"
+        target.write_text("")
+        cfg.known_vendors_file.symlink_to(target)
+        problems = cfg.state_trust_warnings(euid=0)
+        assert any(str(cfg.known_vendors_file) in p and "symlink" in p
+                   for p in problems)
+
+    def test_watch_prints_trust_warning_as_root(self, home, monkeypatch,
+                                                stop_before_monitoring):
+        monkeypatch.setattr(
+            ShadowAIWatchConfig, "state_trust_warnings",
+            lambda self, euid=None: ["/home/u/.shadowai_watch is owned by uid 1000, not root"],
+        )
+        r = _watch([])
+        assert "running as root, but state that controls what is monitored" in r.output
+        assert "owned by uid 1000" in r.output

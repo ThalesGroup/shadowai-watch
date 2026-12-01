@@ -48,6 +48,26 @@ Version: matches the `schema_version` field in every envelope. Current value:
 The dashboard SHOULD respond as quickly as it can after persisting the batch
 (or queueing it durably for persistence) — slow responses block agent batches.
 
+### Validate per event; never reject a whole batch for one event
+
+Because the agent spools and retries a failed batch indefinitely, a receiver
+that answers a whole batch with 4xx because **one** event fails validation
+wedges the pipeline: every later batch queues behind it. This has happened in
+practice. A receiver whose discriminated union on `event.event_type` lacked
+`file_accessed` (§5.3a) answered every batch from an eBPF-mode agent with
+`422 union_tag_invalid`, and no event was ingested until the server learned
+the type.
+
+Receivers SHOULD therefore:
+
+- **Validate per event.** Record an invalid event as a failed entry in a
+  per-event result list and still persist the rest of the batch. Keep the
+  response 2xx (207 Multi-Status works well) rather than a top-level 422.
+- **Tolerate unknown `event_type` values.** Store them raw (or log and skip
+  them) with a catch-all model instead of rejecting them. This keeps an older
+  receiver working when a newer agent adds an event type (§8).
+- **Ignore unknown fields** inside known event types (§8).
+
 ---
 
 ## 2. Request body

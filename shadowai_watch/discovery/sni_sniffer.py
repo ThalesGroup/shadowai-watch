@@ -41,6 +41,11 @@ from shadowai_watch.discovery.tls_dns_parsers import (
     parse_client_hello,
     parse_dns_response,
 )
+from shadowai_watch.discovery.tls_reassembly import (
+    ClientHelloReassembler,
+    declared_record_len,
+    is_client_hello_start,
+)
 from shadowai_watch.models import ProcessInfo
 from shadowai_watch.util.proc_helpers import (
     find_all_pids_by_inodes,
@@ -112,6 +117,9 @@ class SniSniffer(DiscoveryBackend):
         self._callback: Callable[[ProcessInfo, str, str], None] | None = None
         self._seen_agents: set[tuple[int, int]] = set()
         self._observed_dns: dict[str, tuple[str, float]] = {}
+        # ClientHellos longer than one segment (post-quantum key shares) are
+        # buffered per flow until complete; bounded, see tls_reassembly.
+        self._reasm = ClientHelloReassembler()
         self._filter_buf = None  # keep alive to prevent the pointer being freed
 
     def is_available(self) -> bool:
@@ -167,6 +175,7 @@ class SniSniffer(DiscoveryBackend):
             try:
                 packet = self._sock.recv(65535)
             except socket.timeout:
+                self._reap_abandoned(sweep=True)
                 continue
             except OSError as e:
                 if not self._stop.is_set():
@@ -195,10 +204,30 @@ class SniSniffer(DiscoveryBackend):
             data_off = (packet[ip_end + 12] >> 4) * 4
             src_port = struct.unpack(">H", packet[ip_end:ip_end + 2])[0]
             dst_port = struct.unpack(">H", packet[ip_end + 2:ip_end + 4])[0]
+            seq = struct.unpack(">I", packet[ip_end + 4:ip_end + 8])[0]
+            flags = packet[ip_end + 13]
             payload = packet[ip_end + data_off:]
-            if dst_port != 443 or not payload:
+            if dst_port != 443:
+                return
+            key = (src_ip, src_port, dst_ip, dst_port)
+            if self._reasm.has_flow(key):
+                hello = self._reasm.feed(key, seq, flags, payload)
+                self._reap_abandoned()
+                if hello is not None:
+                    sni = parse_client_hello(hello) or self._lookup_dns_cache(dst_ip)
+                    if sni:
+                        self._on_tls_connect(src_ip, src_port, dst_ip, sni)
+                return
+            if not payload:
                 return
             sni = parse_client_hello(payload)
+            if not sni and is_client_hello_start(payload) \
+                    and declared_record_len(payload) > len(payload):
+                # SNI may be in a later segment: buffer instead of falling back
+                # to the (less precise) DNS cache now.
+                self._reasm.start(key, seq, payload)
+                self._reap_abandoned()
+                return
             if not sni:
                 sni = self._lookup_dns_cache(dst_ip)
             if not sni:
@@ -212,6 +241,15 @@ class SniSniffer(DiscoveryBackend):
                 return
             payload = packet[ip_end + 8:]
             self._on_dns_response(payload)
+
+    def _reap_abandoned(self, sweep: bool = False) -> None:
+        """DNS-cache fallback for flows whose ClientHello never completed."""
+        if sweep:
+            self._reasm.expire()
+        for src_ip, src_port, dst_ip, _ in self._reasm.pop_abandoned():
+            sni = self._lookup_dns_cache(dst_ip)
+            if sni:
+                self._on_tls_connect(src_ip, src_port, dst_ip, sni)
 
     def _on_dns_response(self, payload: bytes) -> None:
         result = parse_dns_response(payload)

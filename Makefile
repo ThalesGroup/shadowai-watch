@@ -1,7 +1,8 @@
 # shadowai-watch build pipeline
 #
 # Everyday targets:
-#   make bpf       compile the CO-RE BPF objects (needs clang + libbpf-dev + bpftool)
+#   make bpf       compile the CO-RE BPF objects (needs clang + libbpf-dev + bpftool;
+#                  VMLINUX=auto|kernel|ci|PATH picks the vmlinux.h, default auto)
 #   make verify    check committed BPF objects are in sync with their sources
 #   make test      run the unit test suite
 #   make wheel     build the distributable wheel (from committed objects)
@@ -12,6 +13,8 @@
 # `make bpf` is the ONLY target that needs the BPF toolchain. Everything else
 # -- including building the wheel -- works from the committed objects alone.
 PYTHON ?= python3
+# vmlinux.h source for `make bpf`: auto | kernel | ci | PATH (see bpf/build.sh)
+VMLINUX ?= auto
 
 .PHONY: all build bpf verify test wheel hooks clean
 
@@ -20,7 +23,7 @@ all: build
 build: verify test wheel
 
 bpf:
-	./bpf/build.sh
+	./bpf/build.sh --vmlinux $(VMLINUX)
 
 verify:
 	$(PYTHON) tools/verify_bpf_objects.py

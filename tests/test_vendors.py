@@ -321,3 +321,79 @@ class TestFilePermissions:
         store.add_ignored(IgnoredVendor(domain_pattern="*.bad.com"))
         assert (os.stat(known_path).st_mode & 0o777) == 0o600
         assert (os.stat(ignored_path).st_mode & 0o777) == 0o600
+
+
+
+# --- T3: broad-ignore guard --------------------------------------------------
+
+
+def _seeded(store_paths, **kw):
+    known_path, ignored_path = store_paths
+    store = VendorStore(known_path, ignored_path, seed_known=LLM_PROVIDER_DOMAINS, **kw)
+    store.load()
+    return store
+
+
+class TestBroadIgnoreGuard:
+    def test_appended_star_line_is_not_applied(self, store_paths, caplog):
+        """The scripted attack: append '*' to the ignore file directly."""
+        _seeded(store_paths)  # first run seeds the catalog
+        _, ignored_path = store_paths
+        with open(ignored_path, "a") as f:
+            f.write(json.dumps({"domain_pattern": "*"}) + "\n")
+        with caplog.at_level("WARNING"):
+            store = _seeded(store_paths)
+        assert not store.is_ignored("api.openai.com")
+        assert not store.is_ignored("api.anthropic.com")
+        pattern, matched, total = store.rejected_broad_ignores()[0]
+        assert pattern == "*" and matched == total > 0
+        assert any("Not applying broad ignore pattern '*'" in r.getMessage()
+                   for r in caplog.records)
+
+    def test_allow_broad_ignore_applies_it(self, store_paths):
+        store = _seeded(store_paths, allow_broad_ignore=True)
+        store.add_ignored(IgnoredVendor(domain_pattern="*"))
+        assert store.is_ignored("api.openai.com")
+        assert store.rejected_broad_ignores() == []
+
+    def test_narrow_patterns_still_apply(self, store_paths):
+        store = _seeded(store_paths)
+        store.add_ignored(IgnoredVendor(domain_pattern="api.deepseek.com"))
+        store.add_ignored(IgnoredVendor(domain_pattern="bedrock-runtime.*.amazonaws.com"))
+        assert store.is_ignored("api.deepseek.com")
+        assert store.is_ignored("bedrock-runtime.eu-west-1.amazonaws.com")
+        assert not store.is_ignored("api.openai.com")
+
+    @pytest.mark.parametrize("pattern, broad", [
+        ("*", True),
+        ("*.*", True),
+        ("*.com", True),
+        ("api.*", False),           # 7 of 21: below the 50% threshold
+        ("*.amazonaws.com", False),
+        ("api.openai.com", False),
+        ("telemetry.example", False),
+    ])
+    def test_threshold(self, store_paths, pattern, broad):
+        assert _seeded(store_paths).is_broad_ignore(pattern) is broad
+
+    def test_empty_catalog_never_broad(self, store_paths):
+        known_path, ignored_path = store_paths
+        store = VendorStore(known_path, ignored_path)
+        store.load()
+        assert store.is_broad_ignore("*") is False
+
+    def test_suppressed_counts(self, store_paths):
+        store = _seeded(store_paths)
+        store.add_ignored(IgnoredVendor(domain_pattern="api.deepseek.com"))
+        for _ in range(3):
+            store.is_ignored("api.deepseek.com")
+        store.is_ignored("api.openai.com")
+        assert store.pop_suppressed_counts() == {"api.deepseek.com": 3}
+        assert store.pop_suppressed_counts() == {}
+
+    def test_removing_broad_pattern_clears_rejection(self, store_paths):
+        store = _seeded(store_paths)
+        store.add_ignored(IgnoredVendor(domain_pattern="*"))
+        assert store.rejected_broad_ignores()
+        store.remove_ignored("*")
+        assert store.rejected_broad_ignores() == []

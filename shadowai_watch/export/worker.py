@@ -19,6 +19,7 @@ import logging
 import ssl
 import threading
 import time
+import urllib.parse
 import urllib.request
 import uuid
 from typing import Any
@@ -27,6 +28,38 @@ from shadowai_watch import __version__
 from shadowai_watch.export.queue import ExportQueue
 
 log = logging.getLogger(__name__)
+
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def _origin(url: str) -> tuple[str, str, int | None]:
+    parts = urllib.parse.urlsplit(url)
+    scheme = parts.scheme.lower()
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    return scheme, (parts.hostname or "").lower(), port or _DEFAULT_PORTS.get(scheme)
+
+
+class _StripAuthOnCrossOriginRedirect(urllib.request.HTTPRedirectHandler):
+    """Drop the bearer token when a redirect leaves the original origin.
+
+    urllib's default handler copies every header added with add_header() onto
+    the redirected request, so a redirect (or a spoofed one on plain HTTP)
+    to another host, port or scheme, including an https -> http downgrade,
+    would hand the token to that host.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and _origin(req.full_url) != _origin(new.full_url):
+            if new.has_header("Authorization"):
+                log.warning(
+                    "Redirect to a different origin; not forwarding the API key"
+                )
+            new.remove_header("Authorization")
+        return new
 
 
 class ExportWorker:
@@ -65,9 +98,11 @@ class ExportWorker:
         self._sent_events = 0
         self._last_heartbeat = 0.0
         self._ssl_ctx: ssl.SSLContext | None = None
+        self._opener: urllib.request.OpenerDirector | None = None
 
     def start(self):
         self._ssl_ctx = self._build_ssl_context()
+        self._opener = self._build_opener(self._ssl_ctx)
         self._queue.load_spool()
 
         self._thread = threading.Thread(
@@ -137,11 +172,7 @@ class ExportWorker:
             req.add_header("Authorization", f"Bearer {self._api_key}")
 
         try:
-            resp = urllib.request.urlopen(
-                req,
-                context=self._ssl_ctx,
-                timeout=self._connect_timeout,
-            )
+            resp = self._open(req)
             success = 200 <= resp.status < 300
             resp.close()
             if success:
@@ -177,11 +208,7 @@ class ExportWorker:
             req.add_header("Authorization", f"Bearer {self._api_key}")
 
         try:
-            resp = urllib.request.urlopen(
-                req,
-                context=self._ssl_ctx,
-                timeout=self._connect_timeout,
-            )
+            resp = self._open(req)
             success = 200 <= resp.status < 300
             resp.close()
             if success:
@@ -200,6 +227,21 @@ class ExportWorker:
         )
         log.debug("Export backoff: %.1fs (failure #%d)", delay, self._consecutive_failures)
         self._stop.wait(delay)
+
+    def _open(self, req: urllib.request.Request):
+        if self._opener is None:
+            self._ssl_ctx = self._ssl_ctx or self._build_ssl_context()
+            self._opener = self._build_opener(self._ssl_ctx)
+        return self._opener.open(req, timeout=self._connect_timeout)
+
+    @staticmethod
+    def _build_opener(ctx: ssl.SSLContext) -> urllib.request.OpenerDirector:
+        # Same handler chain as urlopen(context=ctx), with the redirect handler
+        # replaced by one that keeps the token on the original origin (S8).
+        return urllib.request.build_opener(
+            urllib.request.HTTPSHandler(context=ctx),
+            _StripAuthOnCrossOriginRedirect(),
+        )
 
     def _build_ssl_context(self) -> ssl.SSLContext:
         ctx = ssl.create_default_context()
