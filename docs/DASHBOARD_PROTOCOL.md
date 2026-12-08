@@ -102,7 +102,7 @@ Every event is wrapped in this envelope:
     "host_id": "8f1c4f0e9e7d4c0b9a83b5f2e1d4c8a7",
     "boot_id": "2a3b4c5d-6e7f-8a9b-0c1d-2e3f4a5b6c7d",
     "hostname": "worker-01.prod.example.com",
-    "agent_scope_version": "0.2.0"
+    "agent_scope_version": "0.3.0"
   },
   "session_id": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
   "agent_session_id": "550e8400-e29b-41d4-a716-446655440000",
@@ -318,7 +318,7 @@ liveness signal:
     "host_id": "8f1c4f0e9e7d4c0b9a83b5f2e1d4c8a7",
     "boot_id": "2a3b4c5d-6e7f-8a9b-0c1d-2e3f4a5b6c7d",
     "hostname": "worker-01",
-    "agent_scope_version": "0.2.0"
+    "agent_scope_version": "0.3.0"
   },
   "session_id": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
   "agent_session_id": "550e8400-e29b-41d4-a716-446655440000",
@@ -343,7 +343,7 @@ liveness signal:
 {
   "schema_version": "1.0",
   "seq": 1,
-  "host": { "host_id": "8f1c4f0e...", "boot_id": "...", "hostname": "worker-01", "agent_scope_version": "0.2.0" },
+  "host": { "host_id": "8f1c4f0e...", "boot_id": "...", "hostname": "worker-01", "agent_scope_version": "0.3.0" },
   "session_id": "f47ac10b-...",
   "agent_session_id": "550e8400-...",
   "event": {
@@ -368,7 +368,7 @@ liveness signal:
 {
   "schema_version": "1.0",
   "seq": 2,
-  "host": { "host_id": "8f1c4f0e...", "boot_id": "...", "hostname": "worker-01", "agent_scope_version": "0.2.0" },
+  "host": { "host_id": "8f1c4f0e...", "boot_id": "...", "hostname": "worker-01", "agent_scope_version": "0.3.0" },
   "session_id": "f47ac10b-...",
   "agent_session_id": "550e8400-...",
   "event": {
@@ -389,7 +389,7 @@ liveness signal:
 {
   "schema_version": "1.0",
   "seq": 3,
-  "host": { "host_id": "8f1c4f0e...", "boot_id": "...", "hostname": "worker-01", "agent_scope_version": "0.2.0" },
+  "host": { "host_id": "8f1c4f0e...", "boot_id": "...", "hostname": "worker-01", "agent_scope_version": "0.3.0" },
   "session_id": "f47ac10b-...",
   "agent_session_id": "550e8400-...",
   "event": {
@@ -415,7 +415,7 @@ liveness signal:
 {
   "schema_version": "1.0",
   "seq": 47,
-  "host": { "host_id": "8f1c4f0e...", "boot_id": "...", "hostname": "worker-01", "agent_scope_version": "0.2.0" },
+  "host": { "host_id": "8f1c4f0e...", "boot_id": "...", "hostname": "worker-01", "agent_scope_version": "0.3.0" },
   "session_id": "f47ac10b-...",
   "agent_session_id": "550e8400-...",
   "event": {

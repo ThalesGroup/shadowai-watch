@@ -151,7 +151,7 @@ Example (from `~/.shadowai_watch/audit.jsonl`):
 {
   "schema_version": "1.0",
   "seq": 0,
-  "host": {"host_id": "8f1c...", "boot_id": "2a3b...", "hostname": "worker-01", "agent_scope_version": "0.2.0"},
+  "host": {"host_id": "8f1c...", "boot_id": "2a3b...", "hostname": "worker-01", "agent_scope_version": "0.3.0"},
   "session_id": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
   "agent_session_id": "550e8400-e29b-41d4-a716-446655440000",
   "event": {
