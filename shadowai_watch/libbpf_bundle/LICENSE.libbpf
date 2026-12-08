@@ -7,7 +7,8 @@ Upstream: https://github.com/libbpf/libbpf
 
 It is bundled here (see tools/fetch_libbpf_bundle.sh) so shadowai-watch's
 eBPF backend works on systems whose distro libbpf is older than 1.0 and
-therefore cannot parse a modern kernel's BTF. The loader prefers the system
-libbpf when it is >= 1.0 and uses this bundled copy only as a fallback.
+therefore cannot parse a modern kernel's BTF. The loader tries
+$SHADOWAI_WATCH_LIBBPF first, then this bundled copy, then the system libbpf
+(any copy older than 1.0 is skipped); see shadowai_watch/util/libbpf_loader.py.
 
 To rebuild/refresh: ./tools/fetch_libbpf_bundle.sh

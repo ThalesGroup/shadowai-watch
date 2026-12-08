@@ -15,6 +15,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import queue
 import signal
 import threading
 import time
@@ -44,6 +46,20 @@ from shadowai_watch.util.proc_helpers import read_ppid
 from shadowai_watch.util.privileges import Privileges
 
 log = logging.getLogger(__name__)
+
+# B4: a tracked non-root pid that has exited is kept in _pid_root this long
+# (late connect/file events from other probes' ring buffers may still need
+# it), then pruned from the cache and the probes' PID maps.
+_PID_EXIT_LINGER = 30.0
+# How often to look for exited pids in /proc (covers objects without
+# handle_exit and pids whose exit event was lost).
+_PID_SWEEP_INTERVAL = 10.0
+# T3: how often to report connections suppressed by the ignore list.
+_SUPPRESSED_REPORT_INTERVAL = 60.0
+
+
+def _pid_alive(pid: int) -> bool:
+    return os.path.exists(f"/proc/{pid}")
 
 
 def _derive_heartbeat_url(endpoint_url: str) -> str | None:
@@ -78,7 +94,11 @@ class AgentState:
         self.tree = ProcessTree(agent.root)
         self.command_monitor = CommandMonitor(self.tree)
         self.inotify = InotifyWatcher()
-        self.network_monitor = NetworkMonitor()
+        self.network_monitor = NetworkMonitor(
+            seen_max=config.net_seen_max,
+            rdns_max=config.rdns_cache_max,
+            rdns_ttl=config.rdns_cache_ttl,
+        )
         self.grace_deadline: float | None = None
 
         if agent.root.cwd:
@@ -110,6 +130,7 @@ class MonitorOrchestrator:
             ignored_path=config.ignored_vendors_file,
             seed_known=config.provider_domains,
             seed_local=config.local_runtimes,
+            allow_broad_ignore=config.allow_broad_ignore,
         )
         self._vendors.load()
 
@@ -123,7 +144,15 @@ class MonitorOrchestrator:
         if with_polling:
             self._scanners.append(ProcNetScanner(self._dns, self._vendors))
             self._scanners.append(LocalLoopbackScanner(self._vendors))
-        self._scanner_lock = threading.Lock()  # guards _seen_agents fan-in across threads
+        # Guards _agents and _pid_root. Only the main thread mutates _agents
+        # (discoveries from SNI/eBPF threads are queued, see
+        # _on_agent_found_safe); the eBPF callback threads read it under this
+        # lock, so every main-thread mutation takes it too.
+        self._scanner_lock = threading.Lock()
+        self._discovery_q: "queue.Queue[tuple[ProcessInfo, str, str]]" = queue.Queue()
+        # Set by _stop and by queued discoveries so the main loop wakes early.
+        self._wake = threading.Event()
+        self._step_error_logged: dict[str, float] = {}
 
         self._sinks: list = []
         self._envelope_builder: EnvelopeBuilder | None = None
@@ -199,6 +228,10 @@ class MonitorOrchestrator:
         # /proc parent-chain walking fails for both, and Chrome's network
         # processes are short-lived and reparent aggressively.
         self._pid_root: dict[int, int] = {}
+        # pid -> monotonic time its exit was first noticed (B4 pruning).
+        self._pid_exited: dict[int, float] = {}
+        self._next_pid_sweep = 0.0
+        self._next_suppressed_report = time.monotonic() + _SUPPRESSED_REPORT_INTERVAL
         self._stop = threading.Event()
         self._privileges = Privileges.detect()
         self._ebpf_execve: EbpfExecveProbe | None = None
@@ -211,7 +244,11 @@ class MonitorOrchestrator:
         if not probe.is_available():
             return False
         try:
-            probe.start(on_exec=self._on_ebpf_exec, on_fork=self._on_ebpf_fork)
+            probe.start(
+                on_exec=self._on_ebpf_exec,
+                on_fork=self._on_ebpf_fork,
+                on_exit=self._on_ebpf_exit,
+            )
         except Exception as e:
             log.warning("eBPF execve probe failed to start: %s", e)
             return False
@@ -301,7 +338,7 @@ class MonitorOrchestrator:
                 "fast 4xx replies) can fall entirely between polls and be missed.\n"
                 "      For guaranteed capture of every connection, enable a kernel-side backend:\n"
                 "        sudo setcap cap_net_raw=eip $(readlink -f $(which python3))  # SNI backend\n"
-                "        sudo -E python3 -m shadowai_watch watch --mode ebpf             # eBPF backend (CO-RE; needs libbpf1)\n"
+                "        sudo shadowai-watch watch --mode ebpf                           # eBPF backend (CO-RE; needs libbpf1)\n"
                 "      COMMAND events only fire when an agent SPAWNS A CHILD PROCESS. "
                 "Agents that make HTTP calls inline (e.g. via requests/openai SDKs) emit none."
             )
@@ -356,17 +393,56 @@ class MonitorOrchestrator:
             self._shutdown()
 
     def _main_loop(self):
+        steps = (
+            self._drain_discoveries,
+            self._dns.maybe_refresh,
+            self._discovery_scan,
+            self._monitor_agents,
+            self._check_agent_exits,
+            self._prune_exited_pids,
+            self._report_suppressed,
+        )
         while not self._stop.is_set():
             t0 = time.monotonic()
 
-            self._dns.maybe_refresh()
-            self._discovery_scan()
-            self._monitor_agents()
-            self._check_agent_exits()
+            # One failing step must not end the run: log and keep going.
+            for step in steps:
+                self._run_step(step)
 
             elapsed = time.monotonic() - t0
             sleep_time = max(0, self._config.scan_interval - elapsed)
-            self._stop.wait(sleep_time)
+            # Clear before the next drain: a discovery queued after this
+            # point sets _wake again, so it is never slept through.
+            self._wake.wait(sleep_time)
+            self._wake.clear()
+
+    def _run_step(self, step) -> None:
+        """Run one main-loop step; log (rate-limited) and swallow errors."""
+        try:
+            step()
+        except Exception:
+            name = getattr(step, "__name__", repr(step))
+            now = time.monotonic()
+            last = self._step_error_logged.get(name)
+            if last is None or now - last >= 60.0:
+                self._step_error_logged[name] = now
+                log.exception("main loop step %s failed; continuing", name)
+
+    def _drain_discoveries(self) -> None:
+        """Apply discoveries queued by event-driven backends (main thread)."""
+        while True:
+            try:
+                proc_info, provider, domain = self._discovery_q.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                self._on_agent_found(proc_info, provider, domain)
+            except Exception:
+                log.warning(
+                    "agent discovery for pid %s failed",
+                    getattr(proc_info, "pid", "?"),
+                    exc_info=True,
+                )
 
     def _discovery_scan(self):
         for backend in self._scanners:
@@ -382,11 +458,18 @@ class MonitorOrchestrator:
                 self._on_agent_found(proc_info, provider, domain)
 
     def _on_agent_found_safe(self, proc_info: ProcessInfo, provider: str, domain: str):
-        """Thread-safe entry point for event-driven backends."""
-        with self._scanner_lock:
-            self._on_agent_found(proc_info, provider, domain)
+        """Thread-safe entry point for event-driven backends (SNI, eBPF).
+
+        Only enqueues. The main loop applies the discovery in
+        _drain_discoveries, so _agents is only ever mutated on the main
+        thread and the main loop never iterates a dict another thread is
+        resizing.
+        """
+        self._discovery_q.put((proc_info, provider, domain))
+        self._wake.set()
 
     def _on_agent_found(self, proc_info: ProcessInfo, provider: str, domain: str):
+        """Enroll a newly discovered agent. Main thread only."""
         if proc_info.identity in self._agents:
             return
 
@@ -395,6 +478,27 @@ class MonitorOrchestrator:
             root=proc_info, provider=provider, domain=domain, runtime=runtime
         )
         state = AgentState(agent, self._config)
+        tree_pids = self._existing_tree_pids(state)
+        with self._scanner_lock:
+            self._enroll_agent(proc_info, state, tree_pids, provider, domain, runtime)
+
+        # Recover connections the subtree already had open before we identified
+        # it as an agent (see _backfill_established_connections). Emitted after
+        # the discovery event so the agent node exists first.
+        self._backfill_established_connections(state)
+
+    def _enroll_agent(
+        self,
+        proc_info: ProcessInfo,
+        state: AgentState,
+        tree_pids: set[int],
+        provider: str,
+        domain: str,
+        runtime: str,
+    ) -> None:
+        """Insert the agent and write its discovery event. Caller holds
+        _scanner_lock, so an eBPF callback cannot attribute a child event to
+        the agent before AGENT_DISCOVERED is written."""
         self._agents[proc_info.identity] = state
         # Enroll the root AND every process already running under it. An agent
         # is discovered only when it first talks to an LLM endpoint, which can
@@ -404,8 +508,9 @@ class MonitorOrchestrator:
         # probe PID maps — the eBPF fork hook only tracks forks that happen
         # after their parent is already tracked — so their connections and file
         # accesses (including exfil from an injected page) would go uncaptured.
-        for pid in self._existing_tree_pids(state):
+        for pid in tree_pids:
             self._pid_root[pid] = proc_info.pid
+            self._pid_exited.pop(pid, None)
             if self._ebpf_execve is not None:
                 self._ebpf_execve.add_pid(pid)
             if self._ebpf_file is not None:
@@ -429,11 +534,6 @@ class MonitorOrchestrator:
             },
         )
         self._event_log.write(event)
-
-        # Recover connections the subtree already had open before we identified
-        # it as an agent (see _backfill_established_connections). Emitted after
-        # the discovery event so the agent node exists first.
-        self._backfill_established_connections(state)
 
     def _existing_tree_pids(self, state: AgentState) -> set[int]:
         """Root PID plus every descendant already running at discovery time.
@@ -552,6 +652,7 @@ class MonitorOrchestrator:
             # cache its owning root so a later connect/file event resolves even
             # after this pid exits.
             self._pid_root[proc_info.pid] = root_pid
+            self._pid_exited.pop(proc_info.pid, None)
             if self._ebpf_file is not None:
                 self._ebpf_file.add_pid(proc_info.pid)
             if self._ebpf_connect is not None:
@@ -587,10 +688,66 @@ class MonitorOrchestrator:
             if root_pid is None:
                 return
             self._pid_root[child_pid] = root_pid
+            self._pid_exited.pop(child_pid, None)
             if self._ebpf_file is not None:
                 self._ebpf_file.add_pid(child_pid)
             if self._ebpf_connect is not None:
                 self._ebpf_connect.add_tracked_pid(child_pid)
+
+    def _on_ebpf_exit(self, pid: int):
+        """A tracked process exited (execve probe, needs handle_exit)."""
+        with self._scanner_lock:
+            if pid in self._pid_root:
+                self._pid_exited.setdefault(pid, time.monotonic())
+
+    def _report_suppressed(self, now: float | None = None) -> None:
+        """T3: periodically say how much the ignore list suppressed, so a
+        planted or overly broad pattern is visible (stderr/log only; no new
+        event type, which the dashboard would reject)."""
+        now = time.monotonic() if now is None else now
+        if now < self._next_suppressed_report:
+            return
+        self._next_suppressed_report = now + _SUPPRESSED_REPORT_INTERVAL
+        counts = self._vendors.pop_suppressed_counts()
+        if not counts:
+            return
+        detail = ", ".join(f"{p!r}: {n}" for p, n in sorted(counts.items()))
+        log.warning(
+            "Ignore list suppressed %d connection(s) in the last %ds (%s)",
+            sum(counts.values()), int(_SUPPRESSED_REPORT_INTERVAL), detail,
+        )
+
+    def _prune_exited_pids(self, now: float | None = None) -> None:
+        """Forget tracked non-root pids that exited over _PID_EXIT_LINGER ago.
+
+        Bounds _pid_root and the probes' PID maps/sets. Without it they only
+        shrank when a whole agent exited, so a long-running browser agent
+        filled the 8,192-entry BPF maps and new children went untracked.
+        """
+        now = time.monotonic() if now is None else now
+        with self._scanner_lock:
+            roots = {ident[0] for ident in self._agents}
+            if now >= self._next_pid_sweep and os.path.isdir("/proc"):
+                self._next_pid_sweep = now + _PID_SWEEP_INTERVAL
+                for pid in self._pid_root:
+                    if pid not in roots and pid not in self._pid_exited \
+                            and not _pid_alive(pid):
+                        self._pid_exited[pid] = now
+            expired = [
+                pid for pid, t in self._pid_exited.items()
+                if now - t >= _PID_EXIT_LINGER
+            ]
+            for pid in expired:
+                del self._pid_exited[pid]
+                if pid in roots:
+                    continue  # agent roots are removed by _check_agent_exits
+                self._pid_root.pop(pid, None)
+                if self._ebpf_execve is not None:
+                    self._ebpf_execve.remove_pid(pid)
+                if self._ebpf_file is not None:
+                    self._ebpf_file.remove_pid(pid)
+                if self._ebpf_connect is not None:
+                    self._ebpf_connect.remove_tracked_pid(pid)
 
     def _on_ebpf_file_event(self, pid: int, path: str, operation: str, uid: int):
         """Fires per openat/unlinkat/renameat/mkdirat inside a tracked tree."""
@@ -747,7 +904,8 @@ class MonitorOrchestrator:
         now = time.monotonic()
         to_remove = []
 
-        for identity, state in self._agents.items():
+        # Iterate a snapshot; removal below happens under the lock.
+        for identity, state in list(self._agents.items()):
             if state.tree.is_root_alive():
                 state.grace_deadline = None
                 continue
@@ -761,19 +919,33 @@ class MonitorOrchestrator:
                 to_remove.append(identity)
 
         for identity in to_remove:
-            state = self._agents.pop(identity)
-            root_pid = state.agent.root.pid
-            if self._ebpf_execve is not None:
-                self._ebpf_execve.remove_pid(root_pid)
-            if self._ebpf_file is not None:
-                self._ebpf_file.remove_pid(root_pid)
-            if self._ebpf_connect is not None:
-                self._ebpf_connect.remove_tracked_pid(root_pid)
-            # Drop this agent's pid->root cache entries so the map doesn't grow
-            # without bound across many short-lived agents.
-            self._pid_root = {
-                p: r for p, r in self._pid_root.items() if r != root_pid
-            }
+            with self._scanner_lock:
+                state = self._agents.pop(identity, None)
+                if state is None:
+                    continue
+                root_pid = state.agent.root.pid
+                if self._ebpf_execve is not None:
+                    self._ebpf_execve.remove_pid(root_pid)
+                if self._ebpf_file is not None:
+                    self._ebpf_file.remove_pid(root_pid)
+                if self._ebpf_connect is not None:
+                    self._ebpf_connect.remove_tracked_pid(root_pid)
+                # Drop this agent's pid->root cache entries so the map doesn't
+                # grow without bound across many short-lived agents.
+                dropped = [p for p, r in self._pid_root.items() if r == root_pid]
+                for p in dropped:
+                    del self._pid_root[p]
+                    self._pid_exited.pop(p, None)
+                    # Also clear the agent's descendants from the probe maps;
+                    # previously only the root was removed and the rest leaked.
+                    if p == root_pid:
+                        continue
+                    if self._ebpf_execve is not None:
+                        self._ebpf_execve.remove_pid(p)
+                    if self._ebpf_file is not None:
+                        self._ebpf_file.remove_pid(p)
+                    if self._ebpf_connect is not None:
+                        self._ebpf_connect.remove_tracked_pid(p)
             duration = time.time() - state.agent.discovered_at
             event = AuditEvent(
                 timestamp=AuditEvent.now(),
@@ -818,7 +990,7 @@ class MonitorOrchestrator:
                 sink.stop()
             except Exception as e:
                 log.warning("Failed to stop sink %s: %s", type(sink).__name__, e)
-        for state in self._agents.values():
+        for state in list(self._agents.values()):
             state.teardown()
         self._event_log.close()
         print(f"\nShutdown complete. {self._event_log.event_count} events logged.")
@@ -826,6 +998,7 @@ class MonitorOrchestrator:
     def _setup_signals(self):
         def handler(signum, frame):
             self._stop.set()
+            self._wake.set()
 
         signal.signal(signal.SIGINT, handler)
         signal.signal(signal.SIGTERM, handler)

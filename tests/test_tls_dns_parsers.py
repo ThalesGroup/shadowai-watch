@@ -26,14 +26,45 @@ from shadowai_watch.discovery.tls_dns_parsers import (
 )
 
 
-def _build_client_hello(sni: bytes | None) -> bytes:
+def _ext(ext_type: int, data: bytes) -> bytes:
+    return struct.pack(">HH", ext_type, len(data)) + data
+
+
+def _sni_ext(sni: bytes) -> bytes:
+    host_entry = b"\x00" + struct.pack(">H", len(sni)) + sni
+    sni_list = struct.pack(">H", len(host_entry)) + host_entry
+    return _ext(0x0000, sni_list)
+
+
+def _pq_key_share_ext() -> bytes:
+    """key_share with X25519MLKEM768 (0x11ec, 1216-byte share) + X25519."""
+    hybrid = struct.pack(">HH", 0x11EC, 1216) + bytes(range(256)) * 4 + b"\xab" * 192
+    x25519 = struct.pack(">HH", 0x001D, 32) + b"\x42" * 32
+    shares = hybrid + x25519
+    return _ext(0x0033, struct.pack(">H", len(shares)) + shares)
+
+
+def _pq_tail_exts() -> bytes:
+    """Extensions a browser sends after key_share (ALPN, sig algs, padding),
+    bringing the ClientHello to a realistic size of about 1.7 KB."""
+    alpn_list = b"\x02h2\x08http/1.1"
+    alpn = _ext(0x0010, struct.pack(">H", len(alpn_list)) + alpn_list)
+    sig_algs = _ext(0x000D, b"\x00\x10" + b"\x04\x03\x08\x04\x04\x01\x05\x03\x08\x05\x05\x01\x08\x06\x06\x01")
+    padding = _ext(0x0015, b"\x00" * 300)
+    return _pq_key_share_ext() + alpn + sig_algs + padding
+
+
+def _build_client_hello(
+    sni: bytes | None, extra_extensions: bytes = b"", sni_first: bool = True
+) -> bytes:
     """Build a minimal but valid TLS 1.2 ClientHello with optional SNI extension."""
     # Extensions section
     ext_section = b""
-    if sni is not None:
-        host_entry = b"\x00" + struct.pack(">H", len(sni)) + sni
-        sni_list = struct.pack(">H", len(host_entry)) + host_entry
-        ext_section += struct.pack(">HH", 0x0000, len(sni_list)) + sni_list
+    if sni is not None and sni_first:
+        ext_section += _sni_ext(sni)
+    ext_section += extra_extensions
+    if sni is not None and not sni_first:
+        ext_section += _sni_ext(sni)
 
     # Handshake body
     body = b"\x03\x03"              # client_version = TLS 1.2
@@ -71,10 +102,40 @@ class TestParseClientHello:
         full = _build_client_hello(b"api.openai.com")
         assert parse_client_hello(full[:20]) is None
 
-    def test_truncated_extension_list(self):
+    def test_truncated_sni_extension(self):
         full = _build_client_hello(b"api.openai.com")
-        # Lop off the last 5 bytes of the SNI extension
+        # Lop off the last 5 bytes of the SNI extension: the name itself is
+        # incomplete, so no (partial) SNI may be returned.
         assert parse_client_hello(full[:-5]) is None
+
+    def test_pq_client_hello_first_segment(self):
+        # A post-quantum ClientHello (X25519MLKEM768 key share) is over 1.4 KB
+        # and spans TCP segments; the sniffer only sees the first one. The
+        # declared record/handshake/extension lengths exceed what was
+        # captured, but SNI precedes key_share and is complete.
+        supported_groups = _ext(0x000A, b"\x00\x04\x11\xec\x00\x1d")
+        full = _build_client_hello(
+            b"api.anthropic.com", supported_groups + _pq_tail_exts()
+        )
+        assert len(full) > 1400
+        assert parse_client_hello(full) == "api.anthropic.com"
+        first_segment = full[:1400]
+        assert parse_client_hello(first_segment) == "api.anthropic.com"
+
+    def test_cut_inside_later_extension_keeps_sni(self):
+        full = _build_client_hello(b"api.openai.com", _pq_key_share_ext())
+        sni_end = 5 + 4 + 2 + 32 + 1 + 4 + 2 + 2 + len(_sni_ext(b"api.openai.com"))
+        assert parse_client_hello(full[:sni_end]) == "api.openai.com"
+        assert parse_client_hello(full[:sni_end + 10]) == "api.openai.com"
+
+    def test_sni_after_cut_off_extension_is_missed(self):
+        # Without reassembly, SNI placed after a cut-off large extension is
+        # not visible in the first segment (documented limitation).
+        full = _build_client_hello(
+            b"api.openai.com", _pq_tail_exts(), sni_first=False
+        )
+        assert parse_client_hello(full) == "api.openai.com"
+        assert parse_client_hello(full[:1400]) is None
 
     def test_idna_hostname(self):
         # punycode for "münchen.example" host label

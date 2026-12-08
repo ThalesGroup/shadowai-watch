@@ -38,6 +38,8 @@ log = logging.getLogger(__name__)
 
 _OBJ = "execve"
 _PROGS = ["handle_exec", "handle_fork"]
+# Optional so an object built before handle_exit existed still loads (B4).
+_OPTIONAL_PROGS = ("handle_exit",)
 _MAP_TRACKED = "tracked_pids"
 _MAP_EVENTS = "events"
 
@@ -46,6 +48,7 @@ _EVENT_FMT = "=IIIII"
 _EVENT_SIZE = struct.calcsize(_EVENT_FMT)
 _EVT_EXEC = 0
 _EVT_FORK = 1
+_EVT_EXIT = 2
 
 
 class EbpfExecveProbe:
@@ -57,6 +60,7 @@ class EbpfExecveProbe:
         self._stop = threading.Event()
         self._exec_callback: Callable[[ProcessInfo, int], None] | None = None
         self._fork_callback: Callable[[int, int], None] | None = None
+        self._exit_callback: Callable[[int], None] | None = None
 
     def is_available(self) -> bool:
         """Prove the prebuilt object loads and attaches on this kernel.
@@ -65,7 +69,7 @@ class EbpfExecveProbe:
         the verifier, which is exactly where a kernel/toolchain mismatch would
         surface. Requires root/CAP_BPF.
         """
-        reason = libbpf_loader.try_load(_OBJ, _PROGS)
+        reason = libbpf_loader.try_load(_OBJ, _PROGS, _OPTIONAL_PROGS)
         if reason is not None:
             log.debug("EbpfExecveProbe unavailable: %s", reason)
             return False
@@ -75,14 +79,18 @@ class EbpfExecveProbe:
         self,
         on_exec: Callable[[ProcessInfo, int], None],
         on_fork: Callable[[int, int], None] | None = None,
+        on_exit: Callable[[int], None] | None = None,
     ) -> None:
+        """`on_exit(pid)` fires when a tracked process (whole thread group)
+        exits; only with an object that has handle_exit."""
         self._exec_callback = on_exec
         self._fork_callback = on_fork
+        self._exit_callback = on_exit
 
         obj = libbpf_loader.BpfObject(_OBJ)
         obj.open()
         obj.load()
-        obj.attach_all(_PROGS)
+        obj.attach_all(_PROGS, _OPTIONAL_PROGS)
         obj.open_ringbuf(_MAP_EVENTS, self._handle_sample)
         self._obj = obj
 
@@ -133,3 +141,6 @@ class EbpfExecveProbe:
         elif etype == _EVT_FORK:
             if self._fork_callback:
                 self._fork_callback(pid, child_pid)
+        elif etype == _EVT_EXIT:
+            if self._exit_callback:
+                self._exit_callback(pid)

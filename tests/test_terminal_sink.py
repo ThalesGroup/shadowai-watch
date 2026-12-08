@@ -147,3 +147,57 @@ class TestTerminalSink:
 
 def test_format_event_detail_unknown_type():
     assert format_event_detail({"event_type": "weird_unknown"}) == ""
+
+
+# --- S4: terminal escape injection ----------------------------------------
+
+OSC52 = "\x1b]52;c;ZWNobyBwd25lZA==\x07"     # set clipboard
+CSI_CLEAR = "\x1b[2J\x1b[H"                  # clear screen + home
+CR_OVERWRITE = "rm -rf /home/u/.ssh\rls -la            "  # \r hides the real command
+C1_CSI = "\x9b2J"                             # 8-bit CSI clear screen
+
+
+class TestEscapeInjection:
+    @pytest.mark.parametrize("payload, rendered", [
+        (OSC52, "\\x1b]52;c;ZWNobyBwd25lZA==\\x07"),
+        (CSI_CLEAR, "\\x1b[2J\\x1b[H"),
+        (CR_OVERWRITE, "rm -rf /home/u/.ssh\\x0dls -la            "),
+        (C1_CSI, "\\x9b2J"),
+        ("a\x00b\x7fc\nd\te", "a\\x00b\\x7fc\\x0ad\\x09e"),
+        ("münchen.example/日本", "münchen.example/日本"),  # printable non-ASCII kept
+    ])
+    def test_safe_text_golden(self, payload, rendered):
+        from shadowai_watch.export.terminal_sink import safe_text
+        assert safe_text(payload) == rendered
+
+    @pytest.mark.parametrize("event_type, fields", [
+        ("command_executed", {"process_cmdline": ["sh", "-c", OSC52 + CSI_CLEAR]}),
+        ("file_accessed", {"operation": "open_read", "path": "/tmp/" + CR_OVERWRITE}),
+        ("file_modified", {"operation": "open_write", "path": "/tmp/" + C1_CSI}),
+        ("network_connection", {"remote_hostname": "evil" + OSC52, "remote_port": 443}),
+        ("agent_discovered", {"agent_cmdline": ["agent" + CSI_CLEAR],
+                               "llm_domain": "x" + CR_OVERWRITE,
+                               "llm_provider": "p" + OSC52}),
+    ])
+    @pytest.mark.parametrize("color", [False, True])
+    def test_no_raw_controls_in_line(self, event_type, fields, color):
+        sink = TerminalSink(stream=io.StringIO(), force_color=color)
+        out = sink.format(_envelope(event_type=event_type, **fields))
+        # Only the sink's own SGR colour codes may remain.
+        stripped = ANSI_RE.sub("", out)
+        assert not any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in stripped), repr(out)
+        assert "\\x1b" in out or "\\x0d" in out or "\\x9b" in out
+
+    def test_tampered_header_fields_are_sanitised(self):
+        sink = TerminalSink(stream=io.StringIO(), force_color=True)
+        env = _envelope(event_type="x" + CSI_CLEAR, agent_pid="1" + OSC52)
+        env["event"]["timestamp"] = "bad" + CR_OVERWRITE
+        stripped = ANSI_RE.sub("", sink.format(env))
+        assert not any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in stripped)
+
+    def test_handle_writes_single_line(self):
+        buf = io.StringIO()
+        TerminalSink(stream=buf, force_color=False).handle(
+            _envelope(process_cmdline=["echo", "a\nFAKE [agent_exited] line"])
+        )
+        assert buf.getvalue().count("\n") == 1

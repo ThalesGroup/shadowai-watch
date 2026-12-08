@@ -649,3 +649,317 @@ class TestAgentState:
         state.teardown()
         # Idempotent — second call must not raise.
         state.teardown()
+
+
+# --- B2: thread-safety of the agent table ---------------------------------
+#
+# These tests replace AgentState and Privileges.detect with fakes so they need
+# no /proc, inotify or AF_PACKET and also run on non-Linux dev machines.
+
+import threading
+
+from shadowai_watch.monitoring import orchestrator as orch_mod
+
+
+class _FakeTree:
+    def __init__(self):
+        self.pids: set[int] = set()
+        self.alive = True
+
+    def is_root_alive(self):
+        return self.alive
+
+    def snapshot_pids(self):
+        return set()
+
+    def get_process(self, pid):
+        return None
+
+
+class _FakeState:
+    def __init__(self, agent, config):
+        self.agent = agent
+        self.tree = _FakeTree()
+        self.grace_deadline = None
+        self.command_monitor = type("CM", (), {"scan": lambda self: ([], [])})()
+        self.inotify = type("IN", (), {"read_events": lambda self: []})()
+        self.network_monitor = type(
+            "NM", (), {"scan": lambda self, *a, **k: []}
+        )()
+        self.torn_down = False
+
+    def teardown(self):
+        self.torn_down = True
+
+
+def _proc(pid: int) -> ProcessInfo:
+    return ProcessInfo(
+        pid=pid, ppid=1, uid=1000, comm="agent", cmdline=["agent"],
+        exe_path="/usr/bin/agent", cwd="", start_time=pid * 10,
+    )
+
+
+@pytest.fixture
+def fake_runtime(monkeypatch):
+    monkeypatch.setattr(orch_mod, "AgentState", _FakeState)
+    monkeypatch.setattr(
+        orch_mod.Privileges, "detect", classmethod(lambda cls: object())
+    )
+    monkeypatch.setattr(orch_mod, "read_ppid", lambda pid: None)
+
+
+class TestAgentTableThreadSafety:
+    def test_threaded_discovery_is_queued_not_applied(
+        self, tmp_path, isolated_home, fake_runtime
+    ):
+        orch = _bare_orchestrator(tmp_path)
+        orch._event_log.open()
+        try:
+            t = threading.Thread(
+                target=orch._on_agent_found_safe,
+                args=(_proc(4242), "p", "api.example.com"),
+            )
+            t.start()
+            t.join()
+            # Not applied from the backend thread ...
+            assert orch._agents == {}
+            assert orch._wake.is_set()
+            # ... only when the main loop drains the queue.
+            orch._drain_discoveries()
+            assert (4242, 42420) in orch._agents
+        finally:
+            orch._event_log.close()
+
+    def test_stress_discovery_vs_exits_and_callbacks(
+        self, tmp_path, isolated_home, fake_runtime
+    ):
+        """A thread hammering _on_agent_found_safe and another hammering the
+        eBPF callbacks while the main thread runs monitor/exit passes must
+        never raise (regression: 'dictionary changed size during iteration'
+        ended the run)."""
+        config = _bare_config(tmp_path)
+        config.grace_period = 0.0
+        orch = MonitorOrchestrator(config, with_polling=False, terminal=False)
+        orch._event_log.open()
+        n_agents = 1000
+        stop = threading.Event()
+        errors: list[BaseException] = []
+
+        def discover():
+            try:
+                for pid in range(10_000, 10_000 + n_agents):
+                    orch._on_agent_found_safe(_proc(pid), "p", "api.example.com")
+            except BaseException as e:  # pragma: no cover - failure path
+                errors.append(e)
+
+        def callbacks():
+            try:
+                while not stop.is_set():
+                    for pid in (10_000, 10_500, 10_999):
+                        orch._on_ebpf_tracked_connect(pid, "203.0.113.1", 443)
+                        orch._on_ebpf_fork(pid, pid + 100_000)
+                        orch._on_ebpf_file_event(pid, "/tmp/x", "open_read", 1000)
+                    # Real probe threads block in ring-buffer poll between
+                    # events; a tight loop would just starve the main thread
+                    # of the (unfair) lock.
+                    time.sleep(0.0002)
+            except BaseException as e:  # pragma: no cover - failure path
+                errors.append(e)
+
+        threads = [threading.Thread(target=discover), threading.Thread(target=callbacks)]
+        for t in threads:
+            t.start()
+        seen: set[tuple[int, int]] = set()
+        try:
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                orch._drain_discoveries()
+                orch._monitor_agents()
+                for ident, state in list(orch._agents.items()):
+                    seen.add(ident)
+                    state.tree.alive = False  # every agent exits immediately
+                orch._check_agent_exits()
+                orch._check_agent_exits()
+                if not threads[0].is_alive() and orch._discovery_q.empty() \
+                        and not orch._agents:
+                    break
+        finally:
+            stop.set()
+            for t in threads:
+                t.join(timeout=10)
+            orch._event_log.close()
+
+        assert errors == []
+        assert len(seen) == n_agents
+        assert orch._agents == {}
+        # pid->root cache is pruned with each exited agent.
+        assert all(r not in range(10_000, 10_000 + n_agents)
+                   for r in orch._pid_root.values())
+
+    def test_main_loop_survives_failing_step(
+        self, tmp_path, isolated_home, fake_runtime, caplog
+    ):
+        orch = _bare_orchestrator(tmp_path)
+        orch._config.scan_interval = 0.0
+        calls = {"monitor": 0, "exits": 0}
+
+        def boom():
+            calls["monitor"] += 1
+            raise RuntimeError("dictionary changed size during iteration")
+
+        def exits():
+            calls["exits"] += 1
+            if calls["exits"] >= 5:
+                orch._stop.set()
+
+        boom.__name__ = "_monitor_agents"
+        orch._monitor_agents = boom
+        orch._check_agent_exits = exits
+        orch._dns.maybe_refresh = lambda: None
+        with caplog.at_level("ERROR", logger=orch_mod.__name__):
+            orch._main_loop()
+        assert calls["exits"] == 5  # loop kept going after each failure
+        # Rate-limited: one traceback, not one per iteration.
+        failures = [r for r in caplog.records if "_monitor_agents" in r.getMessage()]
+        assert len(failures) == 1
+
+
+# --- B4: pruning exited pids ------------------------------------------------
+
+
+class _MapProbe:
+    """Fake execve/file/connect probe recording map adds and removes."""
+
+    def __init__(self):
+        self.pids: set[int] = set()
+        self.removed: list[int] = []
+
+    def add_pid(self, pid):
+        self.pids.add(pid)
+
+    add_tracked_pid = add_pid
+
+    def remove_pid(self, pid):
+        self.pids.discard(pid)
+        self.removed.append(pid)
+
+    remove_tracked_pid = remove_pid
+
+
+class TestExitedPidPruning:
+    def _orch(self, tmp_path, monkeypatch):
+        orch = _bare_orchestrator(tmp_path)
+        orch._event_log.open()
+        self.probes = [_MapProbe(), _MapProbe(), _MapProbe()]
+        orch._ebpf_execve, orch._ebpf_file, orch._ebpf_connect = self.probes
+        # Agent root 500 with child 501 (via fork callback).
+        orch._on_agent_found(_proc(500), "p", "api.example.com")
+        orch._on_ebpf_fork(500, 501)
+        orch._on_ebpf_fork(500, 502)
+        assert {500, 501, 502} <= set(orch._pid_root)
+        monkeypatch.setattr(orch_mod.os.path, "isdir", lambda p: False)  # no sweep
+        return orch
+
+    def test_exit_event_prunes_after_linger(self, tmp_path, isolated_home,
+                                            fake_runtime, monkeypatch):
+        orch = self._orch(tmp_path, monkeypatch)
+        orch._on_ebpf_exit(501)
+        t_exit = orch._pid_exited[501]
+        orch._prune_exited_pids(now=t_exit + 1)
+        assert 501 in orch._pid_root  # still attributable for late events
+        orch._prune_exited_pids(now=t_exit + orch_mod._PID_EXIT_LINGER + 1)
+        assert 501 not in orch._pid_root
+        assert all(501 in p.removed for p in self.probes)
+        assert 502 in orch._pid_root and 500 in orch._pid_root
+        orch._event_log.close()
+
+    def test_refork_of_same_pid_cancels_prune(self, tmp_path, isolated_home,
+                                              fake_runtime, monkeypatch):
+        orch = self._orch(tmp_path, monkeypatch)
+        orch._on_ebpf_exit(501)
+        t_exit = orch._pid_exited[501]
+        orch._on_ebpf_fork(500, 501)  # pid reused inside the tracked tree
+        orch._prune_exited_pids(now=t_exit + orch_mod._PID_EXIT_LINGER + 1)
+        assert 501 in orch._pid_root
+        orch._event_log.close()
+
+    def test_root_never_pruned_here(self, tmp_path, isolated_home,
+                                    fake_runtime, monkeypatch):
+        orch = self._orch(tmp_path, monkeypatch)
+        orch._on_ebpf_exit(500)
+        t_exit = orch._pid_exited[500]
+        orch._prune_exited_pids(now=t_exit + orch_mod._PID_EXIT_LINGER + 1)
+        assert 500 in orch._pid_root  # _check_agent_exits owns the root
+        assert all(500 not in p.removed for p in self.probes)
+        orch._event_log.close()
+
+    def test_proc_sweep_finds_exits_without_exit_events(
+            self, tmp_path, isolated_home, fake_runtime, monkeypatch):
+        """Objects built before handle_exit emit no exit events; the /proc
+        sweep still bounds the cache and maps."""
+        orch = self._orch(tmp_path, monkeypatch)
+        monkeypatch.setattr(orch_mod.os.path, "isdir", lambda p: True)
+        monkeypatch.setattr(orch_mod, "_pid_alive", lambda pid: pid != 502)
+        orch._prune_exited_pids(now=1000.0)
+        assert 502 in orch._pid_exited and 501 not in orch._pid_exited
+        orch._prune_exited_pids(now=1000.0 + orch_mod._PID_EXIT_LINGER)
+        assert 502 not in orch._pid_root
+        assert all(502 in p.removed for p in self.probes)
+        orch._event_log.close()
+
+    def test_agent_exit_clears_descendants_from_probe_maps(
+            self, tmp_path, isolated_home, fake_runtime, monkeypatch):
+        orch = self._orch(tmp_path, monkeypatch)
+        orch._config.grace_period = 0.0
+        state = next(iter(orch._agents.values()))
+        state.tree.alive = False
+        orch._check_agent_exits()
+        orch._check_agent_exits()
+        assert orch._agents == {}
+        assert orch._pid_root == {}
+        for p in self.probes:
+            assert {500, 501, 502} <= set(p.removed)
+            assert not (p.pids & {500, 501, 502})
+        orch._event_log.close()
+
+    def test_bounded_under_churn(self, tmp_path, isolated_home, fake_runtime,
+                                 monkeypatch):
+        """Many short-lived children: the cache stays bounded."""
+        orch = self._orch(tmp_path, monkeypatch)
+        now = 0.0
+        for i in range(20_000):
+            child = 10_000 + i
+            orch._on_ebpf_fork(500, child)
+            orch._on_ebpf_exit(child)
+            orch._pid_exited[child] = now
+            if i % 100 == 0:
+                orch._prune_exited_pids(now=now)
+            now += 0.01
+        orch._prune_exited_pids(now=now + orch_mod._PID_EXIT_LINGER)
+        assert len(orch._pid_root) <= 3
+        orch._event_log.close()
+
+
+
+class TestSuppressedReport:
+    def test_reports_counts_periodically(self, tmp_path, isolated_home,
+                                         fake_runtime, caplog):
+        from shadowai_watch.discovery.vendors import IgnoredVendor
+
+        orch = _bare_orchestrator(tmp_path)
+        orch.vendors.add_ignored(IgnoredVendor(domain_pattern="api.deepseek.com"))
+        for _ in range(4):
+            orch.vendors.is_ignored("api.deepseek.com")
+        start = orch._next_suppressed_report
+        with caplog.at_level("WARNING", logger=orch_mod.__name__):
+            orch._report_suppressed(now=start - 1)  # not due yet
+            assert not caplog.records
+            orch._report_suppressed(now=start)
+        msgs = [r.getMessage() for r in caplog.records]
+        assert len(msgs) == 1
+        assert "suppressed 4 connection(s)" in msgs[0]
+        assert "'api.deepseek.com': 4" in msgs[0]
+        caplog.clear()
+        with caplog.at_level("WARNING", logger=orch_mod.__name__):
+            orch._report_suppressed(now=start + 10_000)  # nothing new
+        assert not caplog.records

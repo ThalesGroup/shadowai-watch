@@ -1,5 +1,22 @@
 # TODO — deferred work
 
+## Refuse API keys over cleartext HTTP by default
+
+Today (decision 2026-11-23, FIX_PLAN Q3 = keep the http default and warn
+only): `--dashboard-host` builds an `http://` URL, and a bearer token sent
+over plain `http://` to a non-loopback host only prints a warning
+(`_check_cleartext_token` in `shadowai_watch/cli.py`). The booth dashboard
+is plain HTTP on port 8000, which is why this was not enforced for v0.3.0.
+
+To enable once the dashboard (or any lab target) serves HTTPS:
+
+- set `REFUSE_CLEARTEXT_TOKEN = True` in `shadowai_watch/cli.py`; the refuse
+  path already exists and is tested (`test_refuse_mode_ready_for_q3`);
+- make `--dashboard-host` build `https://` by default, with
+  `--insecure-http` as the explicit opt-out for lab use;
+- update the README security notes and SECURITY.md, and note it in the
+  changelog as a behaviour change.
+
 ## Extra host details in the heartbeat body
 
 The dashboard's `/api/ingest/heartbeat` accepts only `{"host_id": ...}` today.

@@ -300,3 +300,75 @@ class TestExportWorker:
             worker.stop(timeout=2.0)
 
             assert spool.exists()
+
+
+class TestRedirectTokenHandling:
+    """S8: the bearer token must not follow a redirect to another origin."""
+
+    @staticmethod
+    def _recorder():
+        class _Rec(BaseHTTPRequestHandler):
+            seen: list = []
+            redirect_to: str | None = None
+
+            def _handle(self):
+                length = int(self.headers.get("Content-Length", 0) or 0)
+                if length:
+                    self.rfile.read(length)
+                self.__class__.seen.append((self.command, self.path,
+                                            self.headers.get("Authorization")))
+                if self.__class__.redirect_to and self.path == "/events":
+                    self.send_response(302)
+                    self.send_header("Location", self.__class__.redirect_to)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            do_GET = do_POST = _handle
+
+            def log_message(self, format, *args):
+                pass
+
+        _Rec.seen = []
+        return _Rec
+
+    def _send(self, url):
+        worker = ExportWorker(queue=ExportQueue(max_size=10), endpoint_url=url,
+                              api_key="s3cr3t-token")
+        worker._send_batch([_envelope()])
+
+    def test_cross_origin_redirect_drops_token(self):
+        origin_h, other_h = self._recorder(), self._recorder()
+        other, other_port = _start_server(other_h)
+        origin_h.redirect_to = f"http://127.0.0.1:{other_port}/collect"
+        origin, port = _start_server(origin_h)
+        try:
+            self._send(f"http://127.0.0.1:{port}/events")
+        finally:
+            origin.shutdown()
+            other.shutdown()
+        assert origin_h.seen[0][2] == "Bearer s3cr3t-token"
+        assert other_h.seen, "redirect was not followed"
+        assert all(auth is None for _, _, auth in other_h.seen)
+
+    def test_same_origin_redirect_keeps_token(self):
+        h = self._recorder()
+        server, port = _start_server(h)
+        h.redirect_to = f"http://127.0.0.1:{port}/moved"
+        try:
+            self._send(f"http://127.0.0.1:{port}/events")
+        finally:
+            server.shutdown()
+        assert [p for _, p, _ in h.seen] == ["/events", "/moved"]
+        assert all(auth == "Bearer s3cr3t-token" for _, _, auth in h.seen)
+
+    def test_origin_comparison(self):
+        from shadowai_watch.export.worker import _origin
+
+        assert _origin("https://A.example.com/x") == _origin("https://a.example.com:443/y")
+        assert _origin("https://a.example.com/") != _origin("http://a.example.com/")
+        assert _origin("https://a.example.com/") != _origin("https://a.example.com:8443/")
+        assert _origin("https://a.example.com/") != _origin("https://b.example.com/")

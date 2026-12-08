@@ -49,6 +49,10 @@ _PROGS = [
     "tcp_v6_connect_ret",
     "handle_fork",  # in-kernel fork tracking (closes the fork->connect race)
 ]
+# In-kernel cleanup of exited processes (B4). Optional so an object built
+# before handle_exit existed still loads; the map then only shrinks via the
+# orchestrator's userspace pruning.
+_OPTIONAL_PROGS = ("handle_exit",)
 _MAP_TRACKED = "tracked_pids"
 _MAP_EVENTS = "events"
 
@@ -87,7 +91,7 @@ class EbpfConnectProbe:
         tcp_*_connect kprobes — exactly where a kernel mismatch would surface.
         Requires root/CAP_BPF (and CAP_NET_ADMIN for the kprobes).
         """
-        reason = libbpf_loader.try_load(_OBJ, _PROGS)
+        reason = libbpf_loader.try_load(_OBJ, _PROGS, _OPTIONAL_PROGS)
         self.unavailable_reason = reason
         if reason is not None:
             log.debug("EbpfConnectProbe unavailable: %s", reason)
@@ -100,7 +104,7 @@ class EbpfConnectProbe:
         obj = libbpf_loader.BpfObject(_OBJ)
         obj.open()
         obj.load()
-        obj.attach_all(_PROGS)
+        obj.attach_all(_PROGS, _OPTIONAL_PROGS)
         obj.open_ringbuf(_MAP_EVENTS, self._handle_sample)
         self._obj = obj
 
